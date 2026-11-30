@@ -11,7 +11,10 @@ import (
 // 经验" and does not fix the payload fields, so every number here may stay zero
 // and the card must render without them.
 type SignResult struct {
-	// Already reports today as already claimed (HTTP 409 conflict).
+	// Already reports today as already claimed. The live endpoint answers
+	// 200 {"ok":true,"alreadySigned":true,"coins":0,...} for a repeat call even
+	// though the documentation describes a 409 conflict; both mean the same
+	// thing, so both are reported here.
 	Already bool
 	Coins   int
 	Streak  int
@@ -20,13 +23,15 @@ type SignResult struct {
 
 // SignIn claims today's check-in with the OAuth token (scope write:economy).
 //
-// A 409 conflict is the documented "already signed" answer and is reported as
-// Already, not as an error: the check-in has to stay idempotent.
+// A repeat call must stay a success, not an error: the day being already
+// claimed is reported as Already (see the field comment for the two shapes the
+// server uses).
 func (c *Client) SignIn(ctx context.Context) (SignResult, error) {
 	var out struct {
-		Coins   int `json:"coins"`
-		Streak  int `json:"streak"`
-		Balance int `json:"balance"`
+		Already bool `json:"alreadySigned"`
+		Coins   int  `json:"coins"`
+		Streak  int  `json:"streak"`
+		Balance int  `json:"balance"`
 	}
 	// The endpoint takes no request body; an empty JSON object would be a
 	// different request than the documented one.
@@ -35,7 +40,7 @@ func (c *Client) SignIn(ctx context.Context) (SignResult, error) {
 	var apiErr *APIError
 	switch {
 	case err == nil:
-		return SignResult{Coins: out.Coins, Streak: out.Streak, Balance: out.Balance}, nil
+		return SignResult{Already: out.Already, Coins: out.Coins, Streak: out.Streak, Balance: out.Balance}, nil
 	case errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict:
 		return SignResult{Already: true}, nil
 	default:
