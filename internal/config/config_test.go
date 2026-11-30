@@ -348,6 +348,82 @@ server:
 	}
 }
 
+func TestLibraPublicClientConfig(t *testing.T) {
+	path := writeConfig(t, `
+feishu:
+  webhook: 'https://example.invalid/hook'
+libra:
+  client_id: cid
+  redirect_uri: 'http://127.0.0.1:8973/callback'
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Libra.ClientSecret != "" {
+		t.Errorf("client_secret = %q, want empty", cfg.Libra.ClientSecret)
+	}
+	if cfg.Libra.Scopes != DefaultLibraScopes {
+		t.Errorf("scopes = %q, want %q", cfg.Libra.Scopes, DefaultLibraScopes)
+	}
+}
+
+func TestLibraFollowsConfig(t *testing.T) {
+	path := writeConfig(t, `
+feishu:
+  webhook: 'https://example.invalid/hook'
+libra:
+  client_id: cid
+  redirect_uri: 'http://127.0.0.1:8973/callback'
+  mark_read: true
+  follows:
+    enabled: true
+    interval: 5m
+    first_run: push
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Libra.MarkRead || !cfg.Libra.Follows.Enabled {
+		t.Fatalf("libra flags = %+v", cfg.Libra)
+	}
+	if cfg.Libra.Follows.Interval != 5*time.Minute || cfg.Libra.Follows.FirstRun != FirstRunPush {
+		t.Fatalf("follows = %+v", cfg.Libra.Follows)
+	}
+}
+
+func TestLibraFollowsInvalid(t *testing.T) {
+	for name, body := range map[string]string{
+		"interval": `
+feishu:
+  webhook: 'https://example.invalid/hook'
+libra:
+  client_id: cid
+  redirect_uri: 'http://127.0.0.1:8973/callback'
+  follows:
+    interval: 10s
+`,
+		"first_run": `
+feishu:
+  webhook: 'https://example.invalid/hook'
+libra:
+  client_id: cid
+  redirect_uri: 'http://127.0.0.1:8973/callback'
+  follows:
+    first_run: nope
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, body)
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("err = %v, want a %s validation error", err, name)
+			}
+		})
+	}
+}
+
 func TestLibraOAuthPartialConfigRejected(t *testing.T) {
 	path := writeConfig(t, `
 feishu:

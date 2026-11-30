@@ -499,3 +499,44 @@ func TestBuildLibraCardSystemAndPandora(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildLibraFollowCard(t *testing.T) {
+	items := []libra.FollowItem{
+		{
+			Type: "post",
+			Post: &libra.FollowPost{
+				ID: "p1", ShortID: "s1", Title: "关注的人发了新帖",
+				Author: &libra.User{Username: "alice"},
+				Node:   &libra.FollowNode{Slug: "work"},
+			},
+		},
+		{
+			Type: "comment",
+			Comment: &libra.FollowComment{
+				ID: "c1", Content: "这是一条评论", Author: &libra.User{Username: "bob"},
+				Post: &libra.FollowPost{
+					ID: "p2", ShortID: "s2", Title: "被评论的帖子",
+					Node: &libra.FollowNode{Slug: "life"},
+				},
+			},
+		},
+	}
+	body, err := json.Marshal(BuildLibraFollowCard(items, "https://2libra.com", time.Now()))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, want := range []string{
+		"2libra", "关注流", "@alice 发布了新帖", "关注的人发了新帖",
+		"@bob 发表了评论", "被评论的帖子", "这是一条评论",
+		"https://2libra.com/post/work/s1",
+		"https://2libra.com/post/life/s2?commentId=c1",
+		`"tag":"plain_text"`,
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("card missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(string(body), "lark_md") {
+		t.Errorf("follow card must not use lark_md:\n%s", body)
+	}
+}

@@ -98,7 +98,8 @@ type LibraConfig struct {
 	// BaseURL is the 2libra origin.
 	BaseURL string `yaml:"base_url"`
 	// ClientID / ClientSecret / RedirectURI are the OAuth application
-	// credentials. All three are required together for reminders.
+	// credentials. ClientID and RedirectURI are required together; ClientSecret
+	// is only present for confidential clients and omitted for public clients.
 	ClientID     string `yaml:"client_id"`
 	ClientSecret string `yaml:"client_secret"`
 	RedirectURI  string `yaml:"redirect_uri"`
@@ -110,6 +111,23 @@ type LibraConfig struct {
 	// FilterTypes limits which notification types are pushed. Empty pushes
 	// every type.
 	FilterTypes []string `yaml:"filter_types"`
+	// MarkRead marks pushed 2libra notifications as read. Default off: the
+	// user may want to review them on the site.
+	MarkRead bool `yaml:"mark_read"`
+	// Follows controls the follow-feed radar.
+	Follows LibraFollowsConfig `yaml:"follows"`
+}
+
+// LibraFollowsConfig controls the 2libra follow-feed radar. It is opt-in
+// because it adds a second, content-heavy push stream.
+type LibraFollowsConfig struct {
+	// Enabled turns the follow-feed poller on.
+	Enabled bool `yaml:"enabled"`
+	// Interval is how often the unread count is checked. The timeline is only
+	// fetched when the count is non-zero.
+	Interval time.Duration `yaml:"interval"`
+	// FirstRun is "skip" or "push".
+	FirstRun string `yaml:"first_run"`
 }
 
 // CheckinConfig controls the daily check-in schedule.
@@ -175,6 +193,10 @@ func Default() Config {
 		Libra: LibraConfig{
 			BaseURL: DefaultLibraBaseURL,
 			Scopes:  DefaultLibraScopes,
+			Follows: LibraFollowsConfig{
+				Interval: 10 * time.Minute,
+				FirstRun: FirstRunSkip,
+			},
 		},
 		Checkin: CheckinConfig{
 			Time:     DefaultDailyCheckinTime,
@@ -263,6 +285,24 @@ func (c *Config) applyEnvOverrides() error {
 	if v := envStr("LIBRA_SCOPES", ""); v != "" {
 		c.Libra.Scopes = v
 	}
+	if v, err := envBool("LIBRA_MARK_READ", c.Libra.MarkRead); err != nil {
+		return err
+	} else {
+		c.Libra.MarkRead = v
+	}
+	if v, err := envBool("LIBRA_FOLLOWS_ENABLED", c.Libra.Follows.Enabled); err != nil {
+		return err
+	} else {
+		c.Libra.Follows.Enabled = v
+	}
+	if v, err := envDuration("LIBRA_FOLLOWS_INTERVAL", c.Libra.Follows.Interval); err != nil {
+		return err
+	} else {
+		c.Libra.Follows.Interval = v
+	}
+	if v := envStr("LIBRA_FOLLOWS_FIRST_RUN", ""); v != "" {
+		c.Libra.Follows.FirstRun = v
+	}
 	if v := envStr("V2EX_API_BASE_URL", ""); v != "" {
 		c.V2EX.APIBaseURL = v
 	}
@@ -349,12 +389,20 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: nothing to do: set v2ex.token (reminders), v2ex.cookie/libra.cookie (check-in), libra.client_id (2libra reminders), or pt.sites")
 	}
 	if c.Libra.ClientID != "" || c.Libra.ClientSecret != "" || c.Libra.RedirectURI != "" {
-		if c.Libra.ClientID == "" || c.Libra.ClientSecret == "" || c.Libra.RedirectURI == "" {
-			return fmt.Errorf("config: libra.client_id, libra.client_secret and libra.redirect_uri must be set together")
+		if c.Libra.ClientID == "" || c.Libra.RedirectURI == "" {
+			return fmt.Errorf("config: libra.client_id and libra.redirect_uri must be set (client_secret is only for confidential clients)")
 		}
 		if strings.TrimSpace(c.Libra.Scopes) == "" {
 			return fmt.Errorf("config: libra.scopes must not be empty")
 		}
+	}
+	switch c.Libra.Follows.FirstRun {
+	case FirstRunSkip, FirstRunPush:
+	default:
+		return fmt.Errorf("config: libra.follows.first_run must be %q or %q, got %q", FirstRunSkip, FirstRunPush, c.Libra.Follows.FirstRun)
+	}
+	if c.Libra.Follows.Interval < time.Minute {
+		return fmt.Errorf("config: libra.follows.interval must be >= 1m, got %s", c.Libra.Follows.Interval)
 	}
 	for _, t := range c.Libra.FilterTypes {
 		if !libra.KnownNotificationType(strings.ToLower(t)) {

@@ -686,6 +686,70 @@ func BuildLibraCard(items []libra.Notification, webBase string, at time.Time) Ca
 	return card
 }
 
+// BuildLibraFollowCard renders new activity from the people the user follows.
+// Author names and post text are user-controlled, so they stay in plain_text.
+func BuildLibraFollowCard(items []libra.FollowItem, webBase string, at time.Time) Card {
+	card := Card{Config: CardConfig{WideScreenMode: true}}
+	title := fmt.Sprintf("📡 2libra · 关注流 %d 条新动态", len(items))
+	if len(items) == 1 {
+		title = "📡 2libra · 关注流新动态"
+	}
+	card.Header = &CardHeader{Template: "turquoise", Title: plain(title)}
+
+	shown := items
+	truncated := 0
+	if len(shown) > maxCardItems {
+		truncated = len(shown) - maxCardItems
+		shown = shown[:maxCardItems]
+	}
+	for i, it := range shown {
+		if i > 0 {
+			card.Elements = append(card.Elements, hr())
+		}
+		card.Elements = append(card.Elements, libraFollowElement(it, webBase))
+	}
+
+	note := fmt.Sprintf("来自 2libra 关注流 · %d 条", len(items))
+	if truncated > 0 {
+		note = fmt.Sprintf("来自 2libra 关注流 · 还有 %d 条未显示", truncated)
+	}
+	card.Elements = append(card.Elements, &NoteElement{
+		Tag:      "note",
+		Elements: []TextNode{{Tag: "plain_text", Content: note}},
+	})
+	return card
+}
+
+func libraFollowElement(it libra.FollowItem, webBase string) *DivElement {
+	lines := make([]string, 0, 3)
+	action := "发布了新帖"
+	switch it.Kind() {
+	case "comment":
+		action = "发表了评论"
+	case "moment":
+		action = "发布了动态"
+	}
+	if actor := it.Actor(); actor != "" {
+		lines = append(lines, "@"+actor+" "+action)
+	} else {
+		lines = append(lines, action)
+	}
+	if title := it.Title(); title != "" {
+		lines = append(lines, "标题："+truncate(title, 80))
+	}
+	if body := it.Body(); body != "" && body != it.Title() {
+		lines = append(lines, truncate(body, 300))
+	}
+	el := &DivElement{
+		Tag:  "div",
+		Text: &TextNode{Tag: "plain_text", Content: strings.Join(lines, "\n")},
+	}
+	if link := it.Link(webBase); link != "" {
+		el.Extra = &Button{Tag: "button", Text: plain("查看"), Type: "primary", URL: link}
+	}
+	return el
+}
+
 func libraElement(n libra.Notification, webBase string) *DivElement {
 	lines := make([]string, 0, 3)
 	action := libraAction(n)

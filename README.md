@@ -1,10 +1,11 @@
 # forum-keeper
 
-常驻容器，提供三项功能：
+常驻容器，提供以下功能：
 
 - **每日签到**：V2EX、2libra、PT 站点。
 - **V2EX 提醒**：轮询新提醒并推送。
-- **2libra 提醒**：用官方 OAuth API 轮询新通知并推送。
+- **2libra 提醒**：用官方 OAuth API 的 SSE 长连接实时接收新通知并推送。
+- **2libra 关注流雷达**（可选）：关注的人发帖 / 评论时推送，先查未读数再拉列表。
 - **PT 站内信**：轮询未读消息并推送。
 
 结果通过飞书群自定义机器人发送。
@@ -82,7 +83,7 @@ docker compose up -d
 
 ### 5. 授权 2libra 提醒（可选）
 
-填好 `libra.client_id` / `client_secret` / `redirect_uri` 后，用**包含 `--libra-auth` 的镜像**运行一次：
+填好 `libra.client_id` / `libra.redirect_uri`（机密客户端再填 `client_secret`）后，用**包含 `--libra-auth` 的镜像**运行一次：
 
 ```bash
 docker compose run --rm -it forum-keeper --libra-auth
@@ -115,12 +116,19 @@ docker run --rm -v forum-keeper_data:/data -v "$PWD/libra_token.json:/src:ro" al
 | `v2ex.cookie_file` | 续期后的会话 Cookie 落盘位置，默认与 `state.db` 同目录的 `v2ex_cookie`（容器里是 `/data/v2ex_cookie`），0600 |
 | `v2ex.token` | V2EX 提醒（API 2.0）。留空则关闭提醒 |
 | `libra.cookie` | 2libra 签到（旧接口）。填 `access_token=...` 或裸 token；被 Cloudflare 拦截时加上 `cf_clearance` |
-| `libra.client_id` / `libra.client_secret` / `libra.redirect_uri` | 2libra 提醒的 OAuth 应用凭据，三项必须同时配置。回调地址要与申请时填的完全一致 |
+| `libra.client_id` / `libra.redirect_uri` | 2libra 提醒的 OAuth 应用凭据，两项必须同时配置。回调地址要与申请时填的完全一致 |
+| `libra.client_secret` | 仅机密客户端（有服务端）需要；公开客户端（CLI / 桌面）留空，换令牌只靠 PKCE |
 | `libra.token_file` | OAuth 令牌落盘位置，默认与 `state.db` 同目录的 `libra_token.json`（0600） |
 | `libra.scopes` | 授权 scope，默认 `profile read:me`；提醒不需要金币权限 |
+| `libra.mark_read` | 推送成功后把本次通知标记为已读，默认 `false`（保留站内未读角标） |
+| `libra.follows.enabled` | 关注流雷达开关，默认 `false`。需要 `read:me`，现有令牌即可 |
+| `libra.follows.interval` | 关注流未读数检查间隔，默认 `10m`，最小 `1m` |
+| `libra.follows.first_run` | 首次运行：`skip` 只记录，`push` 全部推送 |
 | `libra.filter_types` | 2libra 推送类型，留空 = 全部；可选 `reply,reply_mention,mention,reaction,system,pandora,level_up,get_reward,favorite,content_check,badge_unlocked,follow,comment_pin` |
 
-V2EX 提醒使用 API Token，签到使用网页 Cookie，两者独立配置。2libra 提醒使用 OAuth 令牌：在 2libra「设置 → OAuth 应用」申请机密客户端，填好三项凭据后运行一次 `--libra-auth`，服务启动时读取令牌并自动刷新（刷新令牌轮换、绝对有效期 90 天，到期需重新授权）。
+V2EX 提醒使用 API Token，签到使用网页 Cookie，两者独立配置。2libra 提醒使用 OAuth 令牌：在 2libra「设置 → OAuth 应用」申请应用（有服务端选机密客户端并填 `client_secret`，CLI / 桌面选公开客户端留空），填好 `client_id` / `redirect_uri` 后运行一次 `--libra-auth`，服务启动时读取令牌并自动刷新（刷新令牌轮换、绝对有效期 90 天，到期需重新授权）。通知走 SSE 长连接；断线按 5s → 60s 指数退避重连，连接建立后补拉一次列表，避免漏掉断线期间的通知。
+
+关注流雷达默认关闭。开启后按 `libra.follows.interval` 先调一次 `/v1/me/follows/unread-count`，只有未读数大于 0 才拉 `/v1/me/follows/timeline`；按活动 id 去重，卡片发送成功后才推进读取游标。第一次运行默认只记录现有动态，不补推历史。启动卡片会显示 2libra 通知未读数。
 
 ### 签到
 
@@ -134,8 +142,8 @@ V2EX 提醒使用 API Token，签到使用网页 Cookie，两者独立配置。2
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `reminders.interval` | `60s` | 轮询间隔，最小 `5s` |
-| `reminders.max_pages` | `3` | 每轮最多翻几页（V2EX 每页 20 条，2libra 每页 50 条） |
+| `reminders.interval` | `60s` | V2EX 轮询间隔，最小 `5s`；2libra 用 SSE，重连退避固定为 5s → 60s |
+| `reminders.max_pages` | `3` | 每轮最多翻几页（V2EX 每页 20 条，2libra 每页 50 条，用于 SSE 事件或重连后的补拉） |
 | `reminders.first_run` | `skip` | 首次运行：`skip` 只记录，`push` 全部推送 |
 | `reminders.mark_read` | `false` | 推送后删除 V2EX 对应提醒 |
 | `reminders.filter_types` | 空 | 推送类型：`reply,mention,thanks,other` |
@@ -184,7 +192,7 @@ Cloudflare/WAF、验证码、随机答题站点返回验证失败；站点维护
 | `--check-config` | 校验配置并打印解析后的站点 |
 | `--checkin [--dry-run]` | 立即签到；`--dry-run` 只打印结果 |
 | `--pt-messages` | 立即轮询一次 PT 站内信 |
-| `--once [--dry-run]` | 单次提醒轮询（V2EX + 2libra）；`--dry-run` 只打印内容 |
+| `--once [--dry-run]` | 单次提醒轮询（V2EX + 2libra 通知/关注流）；`--dry-run` 只打印内容 |
 | `--libra-auth` | 一次性完成 2libra OAuth 授权并落盘令牌 |
 | `--notify-startup` | 发送一张启动卡片，验证 webhook |
 | `--version` | 打印版本 |

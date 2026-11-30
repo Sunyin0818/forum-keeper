@@ -370,3 +370,53 @@ func TestLibraSeenDedupeAndFirstRun(t *testing.T) {
 		t.Fatalf("LibraCount after prune = %d, %v; want 0", n, err)
 	}
 }
+
+func TestLibraFollowState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	if done, err := s.LibraFollowsFirstRunDone(); err != nil || done {
+		t.Fatalf("follows first run = %v, %v; want false", done, err)
+	}
+	if err := s.SetLibraFollowsFirstRunDone(); err != nil {
+		t.Fatalf("SetLibraFollowsFirstRunDone: %v", err)
+	}
+	if done, err := s.LibraFollowsFirstRunDone(); err != nil || !done {
+		t.Fatalf("follows first run = %v, %v; want true", done, err)
+	}
+
+	if at, err := s.LastLibraFollowRead(); err != nil || !at.IsZero() {
+		t.Fatalf("last read = %v, %v; want zero", at, err)
+	}
+	cursor := time.Unix(1_800_000_000, 0)
+	if err := s.SetLibraFollowRead(cursor); err != nil {
+		t.Fatalf("SetLibraFollowRead: %v", err)
+	}
+	if at, err := s.LastLibraFollowRead(); err != nil || !at.Equal(cursor) {
+		t.Fatalf("last read = %v, %v; want %v", at, err, cursor)
+	}
+
+	keys := []string{"post:p1", "comment:c1"}
+	got, err := s.FilterNewLibraFollows(keys)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("FilterNewLibraFollows = %v, %v", got, err)
+	}
+	if err := s.MarkLibraFollows([]string{"post:p1"}); err != nil {
+		t.Fatalf("MarkLibraFollows: %v", err)
+	}
+	got, err = s.FilterNewLibraFollows(keys)
+	if err != nil || len(got) != 1 || got[0] != "comment:c1" {
+		t.Fatalf("new follow keys = %v, %v", got, err)
+	}
+	if err := s.PruneLibraFollowsSeen(time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("PruneLibraFollowsSeen: %v", err)
+	}
+	got, err = s.FilterNewLibraFollows(keys)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("after prune = %v, %v; want both keys new", got, err)
+	}
+}

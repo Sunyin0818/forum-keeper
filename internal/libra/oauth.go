@@ -60,14 +60,13 @@ func (c *Client) Exchange(ctx context.Context, code, verifier string) error {
 	if code == "" || verifier == "" {
 		return errors.New("libra: authorization code and PKCE verifier are required")
 	}
-	tok, err := c.postToken(ctx, url.Values{
+	tok, err := c.postToken(ctx, c.tokenForm(url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {c.cfg.RedirectURI},
 		"client_id":     {c.cfg.ClientID},
-		"client_secret": {c.cfg.ClientSecret},
 		"code_verifier": {verifier},
-	})
+	}))
 	if err != nil {
 		return err
 	}
@@ -94,12 +93,11 @@ func (c *Client) refreshLocked(ctx context.Context) error {
 	if c.token.RefreshToken == "" {
 		return ErrUnauthorized
 	}
-	tok, err := c.postToken(ctx, url.Values{
+	tok, err := c.postToken(ctx, c.tokenForm(url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {c.token.RefreshToken},
 		"client_id":     {c.cfg.ClientID},
-		"client_secret": {c.cfg.ClientSecret},
-	})
+	}))
 	if err != nil {
 		// invalid_grant and 400/401 mean the chain is gone; a 5xx or timeout is
 		// transient and must keep the current refresh token for the next try.
@@ -129,6 +127,16 @@ type tokenResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 }
 
+// tokenForm adds the client credentials. A public client has no secret, and
+// the docs require it to omit client_secret entirely rather than send an empty
+// value.
+func (c *Client) tokenForm(v url.Values) url.Values {
+	if c.cfg.ClientSecret != "" {
+		v.Set("client_secret", c.cfg.ClientSecret)
+	}
+	return v
+}
+
 func (c *Client) postToken(ctx context.Context, form url.Values) (*Token, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+"/api/oauth/token",
 		strings.NewReader(form.Encode()))
@@ -154,7 +162,11 @@ func (c *Client) postToken(ctx context.Context, form url.Values) (*Token, error)
 		return nil, fmt.Errorf("libra: decode token response (HTTP %d): %w", res.StatusCode, err)
 	}
 	if res.StatusCode >= 400 || env.C != 0 {
-		return nil, &APIError{Status: res.StatusCode, Code: env.Code, Message: env.M}
+		apiErr := &APIError{Status: res.StatusCode, Code: env.Code, Message: env.M}
+		if env.RetryAfter > 0 {
+			apiErr.RetryAfter = time.Duration(env.RetryAfter) * time.Second
+		}
+		return nil, apiErr
 	}
 	var d tokenResponse
 	if len(env.D) > 0 && string(env.D) != "null" {

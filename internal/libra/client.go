@@ -1,11 +1,13 @@
 package libra
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,11 +39,15 @@ type Config struct {
 
 // Client is a 2libra v1 API client with a self-refreshing token.
 type Client struct {
-	cfg   Config
-	hc    *http.Client
-	now   func() time.Time
-	mu    sync.Mutex
-	token Token
+	cfg Config
+	hc  *http.Client
+	// streamHC has no overall timeout: the notification stream is a long-lived
+	// response. Connect/header timeouts still apply, and readStream bounds
+	// silence after the headers arrive.
+	streamHC *http.Client
+	now      func() time.Time
+	mu       sync.Mutex
+	token    Token
 }
 
 // New loads the persisted token (if any). A missing file is not an error: the
@@ -62,6 +68,18 @@ func New(cfg Config) (*Client, error) {
 		hc:  &http.Client{Timeout: cfg.Timeout},
 		now: time.Now,
 	}
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		tr = &http.Transport{}
+	}
+	streamTransport := tr.Clone()
+	streamTransport.DialContext = (&net.Dialer{
+		Timeout:   cfg.Timeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	streamTransport.TLSHandshakeTimeout = cfg.Timeout
+	streamTransport.ResponseHeaderTimeout = cfg.Timeout
+	c.streamHC = &http.Client{Transport: streamTransport}
 	if cfg.TokenFile != "" {
 		tok, err := loadToken(cfg.TokenFile)
 		if err != nil {
@@ -104,11 +122,65 @@ func (c *Client) Notifications(ctx context.Context, page, limit int) (*Notificat
 	return &out, nil
 }
 
+// UnreadCount returns the notification badge count without fetching the list.
+func (c *Client) UnreadCount(ctx context.Context) (int, error) {
+	var out struct {
+		UnreadCount int `json:"unread_count"`
+	}
+	if err := c.get(ctx, "/api/v1/me/notifications/unread-count", nil, &out); err != nil {
+		return 0, err
+	}
+	return out.UnreadCount, nil
+}
+
+// MarkNotificationsRead marks up to 100 ids per request, chunking larger
+// batches. An empty slice is a no-op (the API rejects id: [] as a 400).
+func (c *Client) MarkNotificationsRead(ctx context.Context, ids []string) error {
+	for start := 0; start < len(ids); start += 100 {
+		end := min(start+100, len(ids))
+		if err := c.postJSON(ctx, "/api/v1/me/notifications/read", map[string][]string{
+			"id": ids[start:end],
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FollowsTimeline fetches one page of the follow feed. limit is capped at 50.
+func (c *Client) FollowsTimeline(ctx context.Context, page, limit int) (*FollowFeed, error) {
+	q := url.Values{}
+	q.Set("page", fmt.Sprint(page))
+	q.Set("limit", fmt.Sprint(limit))
+	var out FollowFeed
+	if err := c.get(ctx, "/api/v1/me/follows/timeline", q, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FollowsUnreadCount counts follow-feed activity since lastRead. Omitting the
+// parameter is documented to return 0, so a zero lastRead is left out.
+func (c *Client) FollowsUnreadCount(ctx context.Context, lastRead time.Time) (int, error) {
+	q := url.Values{}
+	if !lastRead.IsZero() {
+		q.Set("last_read_at", lastRead.UTC().Format(time.RFC3339))
+	}
+	var out struct {
+		UnreadCount int `json:"unread_count"`
+	}
+	if err := c.get(ctx, "/api/v1/me/follows/unread-count", q, &out); err != nil {
+		return 0, err
+	}
+	return out.UnreadCount, nil
+}
+
 type envelope struct {
-	C    int             `json:"c"`
-	Code string          `json:"code"`
-	M    string          `json:"m"`
-	D    json.RawMessage `json:"d"`
+	C          int             `json:"c"`
+	Code       string          `json:"code"`
+	M          string          `json:"m"`
+	D          json.RawMessage `json:"d"`
+	RetryAfter int             `json:"retry_after"` // seconds, 429 only
 }
 
 func (c *Client) get(ctx context.Context, path string, query url.Values, out any) error {
@@ -157,6 +229,48 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 	return lastErr
 }
 
+func (c *Client) postJSON(ctx context.Context, path string, body any) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("libra: encode %s: %w", path, err)
+	}
+	for attempt := range 2 {
+		tok, err := c.accessToken(ctx)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+path, bytes.NewReader(raw))
+		if err != nil {
+			return fmt.Errorf("libra: request %s: %w", path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", browserUA)
+
+		res, err := c.hc.Do(req)
+		if err != nil {
+			return fmt.Errorf("libra: %s: %w", path, err)
+		}
+		respRaw, readErr := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+		res.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("libra: read %s: %w", path, readErr)
+		}
+		if res.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			if err := c.refreshFor(ctx, tok); err != nil {
+				return err
+			}
+			continue
+		}
+		if res.StatusCode == http.StatusNoContent {
+			return nil
+		}
+		return decodeEnvelope(path, res.StatusCode, respRaw, nil)
+	}
+	return ErrUnauthorized
+}
+
 func decodeEnvelope(path string, status int, raw []byte, out any) error {
 	var env envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -171,7 +285,11 @@ func decodeEnvelope(path string, status int, raw []byte, out any) error {
 		if msg == "" {
 			msg = http.StatusText(status)
 		}
-		return &APIError{Status: status, Code: code, Message: msg}
+		apiErr := &APIError{Status: status, Code: code, Message: msg}
+		if env.RetryAfter > 0 {
+			apiErr.RetryAfter = time.Duration(env.RetryAfter) * time.Second
+		}
+		return apiErr
 	}
 	if out == nil || len(env.D) == 0 || string(env.D) == "null" {
 		return nil

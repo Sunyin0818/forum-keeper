@@ -18,8 +18,8 @@ import (
 // listen on a port, so the callback is loopback: the user pastes the full
 // redirect URL back (the code is single-use and expires after 10 minutes).
 func runLibraAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
-	if cfg.Libra.ClientID == "" || cfg.Libra.ClientSecret == "" || cfg.Libra.RedirectURI == "" {
-		return errors.New("libra.client_id, libra.client_secret and libra.redirect_uri are required")
+	if cfg.Libra.ClientID == "" || cfg.Libra.RedirectURI == "" {
+		return errors.New("libra.client_id and libra.redirect_uri are required (client_secret only for confidential clients)")
 	}
 	c, err := libra.New(libra.Config{
 		BaseURL:      cfg.Libra.BaseURL,
