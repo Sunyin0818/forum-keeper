@@ -334,7 +334,13 @@ func (s *libraCheckinSite) SignIn(ctx context.Context) checkin.Result {
 		return checkin.Result{Site: s.Name(), Status: checkin.StatusSuccess, Detail: libraSignDetail("签到成功", res), At: now}
 	case errors.Is(err, libra.ErrInsufficientScope):
 		if s.fallback != nil {
-			return s.fallback.SignIn(ctx)
+			res := s.fallback.SignIn(ctx)
+			if res.Status == checkin.StatusFailed {
+				// Both paths are dead: say why the cookie path is still being
+				// used, otherwise the card only shows the stale cookie.
+				res.Detail += "；OAuth 缺少 write:economy，重新运行 --libra-auth 可去掉 cookie 依赖"
+			}
+			return res
 		}
 		return checkin.Result{Site: s.Name(), Status: checkin.StatusFailed, At: now,
 			Detail: "缺少金币权限（read:economy / write:economy），重新运行 --libra-auth 并勾选"}

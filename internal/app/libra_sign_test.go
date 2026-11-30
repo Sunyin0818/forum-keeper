@@ -145,6 +145,28 @@ func TestLibraCheckinWithoutScopeAndCookieFails(t *testing.T) {
 	}
 }
 
+func TestLibraCheckinReportsMissingScopeWhenCookieAlsoFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/me/sign" {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"c":403,"code":"insufficient_scope","required_scope":["write:economy"],"m":"缺少权限范围：write:economy","d":null,"t":1}`)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `{"c":401,"m":"Unauthorized","d":null,"t":1}`)
+	}))
+	t.Cleanup(srv.Close)
+	a := newLibraSignApp(t, srv.URL, "access_token=stale")
+
+	res := libraSite(t, a).SignIn(context.Background())
+	if res.Status != checkin.StatusFailed {
+		t.Fatalf("status = %v (%s), want failed", res.Status, res.Detail)
+	}
+	if !strings.Contains(res.Detail, "write:economy") || !strings.Contains(res.Detail, "--libra-auth") {
+		t.Errorf("detail = %q, want the missing scope and the fix named", res.Detail)
+	}
+}
+
 func TestLibraCheckinAlreadySigned(t *testing.T) {
 	srv, _ := signSrv(t, http.StatusConflict, `{"c":409,"code":"conflict","m":"今日已签到","d":null,"t":1}`)
 	a := newLibraSignApp(t, srv.URL, "")
