@@ -76,6 +76,25 @@ func TestSignInWithoutEconomyScope(t *testing.T) {
 	}
 }
 
+func TestSignInAlreadySignedInPayload(t *testing.T) {
+	// Live behaviour (2026-11-30): a repeat POST answers 200 with
+	// alreadySigned=true, not the 409 the documentation describes.
+	c := signClient(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"c":0,"m":"请求成功","d":{"ok":true,"alreadySigned":true,"checkData":null,"streak":1,"coins":0,"balance":146965},"t":1}`)
+	})
+
+	res, err := c.SignIn(context.Background())
+	if err != nil {
+		t.Fatalf("SignIn: %v", err)
+	}
+	if !res.Already {
+		t.Errorf("Already = false, want true (result %+v)", res)
+	}
+	if res.Coins != 0 || res.Streak != 1 || res.Balance != 146965 {
+		t.Errorf("result = %+v, want coins=0 streak=1 balance=146965", res)
+	}
+}
+
 func TestSignInToleratesUnknownPayload(t *testing.T) {
 	c := signClient(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"c":0,"m":"请求成功","d":{"already_signed":true},"t":1}`)
