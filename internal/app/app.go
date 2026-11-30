@@ -189,9 +189,31 @@ func New(cfg *config.Config, logger *slog.Logger, dryRun bool) (*App, error) {
 	return a, nil
 }
 
-// SetLibraClient attaches the OAuth client (used by New and tests).
+// SetLibraClient attaches the OAuth client (used by New and tests) and, once a
+// token is on disk, routes the 2libra check-in through the open API.
 func (a *App) SetLibraClient(c *libra.Client) {
 	a.libra = c
+	a.useLibraCheckinSite()
+}
+
+// useLibraCheckinSite swaps the cookie signer for the OAuth one. Without a
+// token the cookie signer (if configured) stays in place, so a host that has
+// not run --libra-auth yet keeps signing in.
+func (a *App) useLibraCheckinSite() {
+	if a.libra == nil || !a.libra.Authorized() {
+		return
+	}
+	for i, site := range a.sites {
+		if site.Name() != "2libra" {
+			continue
+		}
+		if _, already := site.(*libraCheckinSite); already {
+			return
+		}
+		a.sites[i] = &libraCheckinSite{client: a.libra, fallback: site}
+		return
+	}
+	a.sites = append(a.sites, &libraCheckinSite{client: a.libra})
 }
 
 // LibraConfigured reports whether OAuth credentials are present, regardless of
@@ -289,6 +311,58 @@ func buildCheckinSites(cfg *config.Config) []checkin.Site {
 // SetCheckinSites overrides the configured sites (used by tests).
 func (a *App) SetCheckinSites(sites []checkin.Site) {
 	a.sites = sites
+}
+
+// libraCheckinSite claims the 2libra daily check-in through the open API
+// (POST /api/v1/me/sign) with the OAuth token. The site cookie stays as a
+// fallback: an authorization issued before the economy scopes were requested
+// keeps working while the token is not re-issued.
+type libraCheckinSite struct {
+	client   *libra.Client
+	fallback checkin.Site
+}
+
+func (s *libraCheckinSite) Name() string { return "2libra" }
+
+func (s *libraCheckinSite) SignIn(ctx context.Context) checkin.Result {
+	res, err := s.client.SignIn(ctx)
+	now := time.Now()
+	switch {
+	case err == nil && res.Already:
+		return checkin.Result{Site: s.Name(), Status: checkin.StatusAlready, Detail: libraSignDetail("今日已签过", res), At: now}
+	case err == nil:
+		return checkin.Result{Site: s.Name(), Status: checkin.StatusSuccess, Detail: libraSignDetail("签到成功", res), At: now}
+	case errors.Is(err, libra.ErrInsufficientScope):
+		if s.fallback != nil {
+			return s.fallback.SignIn(ctx)
+		}
+		return checkin.Result{Site: s.Name(), Status: checkin.StatusFailed, At: now,
+			Detail: "缺少金币权限（read:economy / write:economy），重新运行 --libra-auth 并勾选"}
+	case errors.Is(err, libra.ErrUnauthorized):
+		return checkin.Result{Site: s.Name(), Status: checkin.StatusFailed, At: now,
+			Detail: "授权已失效，重新运行 --libra-auth"}
+	default:
+		return checkin.Result{Site: s.Name(), Status: checkin.StatusFailed, Detail: err.Error(), At: now}
+	}
+}
+
+// libraSignDetail renders "签到成功（+200 金币，连续 345 天，余额 147115）" and
+// degrades to the bare prefix when the endpoint sent no numbers.
+func libraSignDetail(prefix string, res libra.SignResult) string {
+	parts := make([]string, 0, 3)
+	if res.Coins > 0 {
+		parts = append(parts, fmt.Sprintf("+%d 金币", res.Coins))
+	}
+	if res.Streak > 0 {
+		parts = append(parts, fmt.Sprintf("连续 %d 天", res.Streak))
+	}
+	if res.Balance > 0 {
+		parts = append(parts, fmt.Sprintf("余额 %d", res.Balance))
+	}
+	if len(parts) == 0 {
+		return prefix
+	}
+	return prefix + "（" + strings.Join(parts, "，") + "）"
 }
 
 // v2exCookieFile is where the renewed V2EX session cookie lives. The config

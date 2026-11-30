@@ -183,7 +183,10 @@ type envelope struct {
 	RetryAfter int             `json:"retry_after"` // seconds, 429 only
 }
 
-func (c *Client) get(ctx context.Context, path string, query url.Values, out any) error {
+// send performs one authenticated request and refreshes the token once on 401.
+// body == nil sends no request body (and no Content-Type); out may be nil when
+// the response payload is not needed.
+func (c *Client) send(ctx context.Context, method, path string, query url.Values, body []byte, out any) error {
 	u := c.cfg.BaseURL + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
@@ -195,13 +198,20 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 		if err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, u, rdr)
 		if err != nil {
 			return fmt.Errorf("libra: request %s: %w", path, err)
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", browserUA)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 
 		res, err := c.hc.Do(req)
 		if err != nil {
@@ -221,6 +231,9 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 			lastErr = &APIError{Status: res.StatusCode, Code: "unauthorized", Message: "token rejected"}
 			continue
 		}
+		if res.StatusCode == http.StatusNoContent {
+			return nil
+		}
 		return decodeEnvelope(path, res.StatusCode, raw, out)
 	}
 	if lastErr == nil {
@@ -229,46 +242,22 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 	return lastErr
 }
 
+func (c *Client) get(ctx context.Context, path string, query url.Values, out any) error {
+	return c.send(ctx, http.MethodGet, path, query, nil, out)
+}
+
 func (c *Client) postJSON(ctx context.Context, path string, body any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("libra: encode %s: %w", path, err)
 	}
-	for attempt := range 2 {
-		tok, err := c.accessToken(ctx)
-		if err != nil {
-			return err
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+path, bytes.NewReader(raw))
-		if err != nil {
-			return fmt.Errorf("libra: request %s: %w", path, err)
-		}
-		req.Header.Set("Authorization", "Bearer "+tok)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", browserUA)
+	return c.send(ctx, http.MethodPost, path, nil, raw, nil)
+}
 
-		res, err := c.hc.Do(req)
-		if err != nil {
-			return fmt.Errorf("libra: %s: %w", path, err)
-		}
-		respRaw, readErr := io.ReadAll(io.LimitReader(res.Body, 4<<20))
-		res.Body.Close()
-		if readErr != nil {
-			return fmt.Errorf("libra: read %s: %w", path, readErr)
-		}
-		if res.StatusCode == http.StatusUnauthorized && attempt == 0 {
-			if err := c.refreshFor(ctx, tok); err != nil {
-				return err
-			}
-			continue
-		}
-		if res.StatusCode == http.StatusNoContent {
-			return nil
-		}
-		return decodeEnvelope(path, res.StatusCode, respRaw, nil)
-	}
-	return ErrUnauthorized
+// postEmpty calls a POST endpoint that takes no request body. The check-in
+// endpoint is one: {"c":0,...} is the whole request.
+func (c *Client) postEmpty(ctx context.Context, path string, out any) error {
+	return c.send(ctx, http.MethodPost, path, nil, nil, out)
 }
 
 func decodeEnvelope(path string, status int, raw []byte, out any) error {
