@@ -63,6 +63,11 @@ func (b *Bot) LibraNotify(ctx context.Context, items []libra.Notification, webBa
 	return b.client.SendCard(ctx, BuildLibraCard(items, webBase, time.Now()))
 }
 
+// LibraFollowNotify pushes new follow-feed activity as one aggregated card.
+func (b *Bot) LibraFollowNotify(ctx context.Context, items []libra.FollowItem, webBase string) error {
+	return b.client.SendCard(ctx, BuildLibraFollowCard(items, webBase, time.Now()))
+}
+
 // SiteMessages reports new tracker inbox messages.
 func (b *Bot) SiteMessages(ctx context.Context, messages []SiteMessage) error {
 	return b.client.SendCard(ctx, BuildSiteMessagesCard(messages, time.Now()))

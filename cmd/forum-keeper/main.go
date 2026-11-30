@@ -123,6 +123,13 @@ func main() {
 				os.Exit(1)
 			}
 		}
+		if service.LibraFollowsEnabled() {
+			polled = true
+			if _, err := service.PollLibraFollowsOnce(ctx); err != nil {
+				logger.Error("2libra follow poll failed", "err", err)
+				os.Exit(1)
+			}
+		}
 		if !polled {
 			logger.Info("no reminder source is configured; nothing to poll")
 		}

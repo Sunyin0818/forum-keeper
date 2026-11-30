@@ -35,8 +35,9 @@ libra:
   # 只保留 access_token（Cloudflare 拦截时再加上 cf_clearance）。
   cookie: ''
   # 2libra 提醒（官方 v1 + OAuth）。在 2libra「设置 → OAuth 应用」申请：
-  # 客户端形态选「有服务端（机密客户端）」，回调地址与 redirect_uri 完全一致。
-  # 三项填好后运行一次 `--libra-auth` 完成授权；令牌落到 token_file（0600）。
+  # 有服务端选「机密客户端」并填 client_secret；CLI / 桌面选「公开客户端」，
+  # client_secret 留空（换令牌只靠 PKCE）。client_id 与 redirect_uri 必填。
+  # 填好后运行一次 `--libra-auth` 完成授权；令牌落到 token_file（0600）。
   # client_id: ''
   # client_secret: ''
   # redirect_uri: 'http://127.0.0.1:8973/callback'
@@ -44,6 +45,14 @@ libra:
   # token_file: '/data/libra_token.json'
   # 授权 scope。提醒只需要这两个；不要为提醒申请 write:economy。
   # scopes: 'profile read:me'
+  # 推送成功后把本次通知标记为已读（默认 false，保留站内未读角标）。
+  # mark_read: false
+  # 关注流雷达：关注的人发帖 / 评论时推送。默认关闭，需要手动开启。
+  # 每轮先查未读数，只有变化时才拉关注流；首次运行默认只记录不推送。
+  # follows:
+  #   enabled: true
+  #   interval: 10m
+  #   first_run: skip
   # 只推送这些类型，留空 = 全部。可选值：
   # reply, reply_mention, mention, reaction, system, pandora, level_up,
   # get_reward, favorite, content_check, badge_unlocked, follow, comment_pin。
@@ -59,9 +68,10 @@ checkin:
   timezone: 'Asia/Shanghai'
 
 reminders:
-  # V2EX 提醒轮询间隔，最小 5s。
+  # V2EX 提醒轮询间隔，最小 5s。2libra 用 SSE，重连退避固定 5s → 60s。
   interval: 60s
-  # 每轮最多翻几页（V2EX 每页 20 条，2libra 每页 50 条）。
+  # 每轮最多翻几页（V2EX 每页 20 条，2libra 每页 50 条；2libra 只在 SSE
+  # 事件或重连补拉时翻页）。
   max_pages: 3
   # 首次运行：skip 只记录不推送，push 全部推送。
   first_run: skip

@@ -18,13 +18,14 @@ import (
 )
 
 var (
-	seenBucket      = []byte("seen")
-	metaBucket      = []byte("meta")
-	ptCheckinBucket = []byte("pt_checkin")
-	ptSeenBucket    = []byte("pt_seen")
-	ptPendingBucket = []byte("pt_pending")
-	ptCardBucket    = []byte("pt_card")
-	libraSeenBucket = []byte("libra_seen")
+	seenBucket             = []byte("seen")
+	metaBucket             = []byte("meta")
+	ptCheckinBucket        = []byte("pt_checkin")
+	ptSeenBucket           = []byte("pt_seen")
+	ptPendingBucket        = []byte("pt_pending")
+	ptCardBucket           = []byte("pt_card")
+	libraSeenBucket        = []byte("libra_seen")
+	libraFollowsSeenBucket = []byte("libra_follows_seen")
 )
 
 const (
@@ -53,7 +54,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{seenBucket, metaBucket, ptCheckinBucket, ptSeenBucket, ptPendingBucket, ptCardBucket, libraSeenBucket} {
+		for _, name := range [][]byte{seenBucket, metaBucket, ptCheckinBucket, ptSeenBucket, ptPendingBucket, ptCardBucket, libraSeenBucket, libraFollowsSeenBucket} {
 			if _, e := tx.CreateBucketIfNotExists(name); e != nil {
 				return e
 			}
@@ -280,6 +281,90 @@ func (s *Store) PruneLibraSeen(before time.Time) error {
 	return nil
 }
 
+// FilterNewLibraFollows returns follow-item keys that have not been pushed
+// yet, preserving input order.
+func (s *Store) FilterNewLibraFollows(ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if s.db == nil {
+		out := make([]string, len(ids))
+		copy(out, ids)
+		return out, nil
+	}
+	var out []string
+	err := s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(libraFollowsSeenBucket)
+		for _, id := range ids {
+			if b == nil || b.Get([]byte(id)) == nil {
+				out = append(out, id)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: filter libra follows: %w", err)
+	}
+	return out, nil
+}
+
+// MarkLibraFollows records pushed follow-item keys. The timestamp lets
+// PruneLibraFollowsSeen keep the bucket bounded.
+func (s *Store) MarkLibraFollows(ids []string) error {
+	if s.db == nil || len(ids) == 0 {
+		return nil
+	}
+	value := unixValue(time.Now())
+	if err := s.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(libraFollowsSeenBucket)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := b.Put([]byte(id), value); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("store: mark libra follows: %w", err)
+	}
+	return nil
+}
+
+// PruneLibraFollowsSeen drops keys older than before.
+func (s *Store) PruneLibraFollowsSeen(before time.Time) error {
+	if s.db == nil || s.readOnly || before.IsZero() {
+		return nil
+	}
+	cutoff := before.Unix()
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(libraFollowsSeenBucket)
+		if b == nil {
+			return nil
+		}
+		var drop [][]byte
+		if err := b.ForEach(func(k, v []byte) error {
+			if len(v) == 8 && int64(binary.BigEndian.Uint64(v)) < cutoff {
+				drop = append(drop, append([]byte(nil), k...))
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, k := range drop {
+			if err := b.Delete(k); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("store: prune libra follows: %w", err)
+	}
+	return nil
+}
+
 func unixValue(t time.Time) []byte {
 	b := make([]byte, 8)
 	binary.BigEndian.PutUint64(b, uint64(t.Unix()))
@@ -388,8 +473,10 @@ func (s *Store) metaTime(key, label string) (time.Time, error) {
 // --- PT site state ---------------------------------------------------------
 
 const (
-	ptFirstRunKey    = "pt_first_run_done"
-	libraFirstRunKey = "libra_first_run_done"
+	ptFirstRunKey           = "pt_first_run_done"
+	libraFirstRunKey        = "libra_first_run_done"
+	libraFollowsFirstRunKey = "libra_follows_first_run_done"
+	libraFollowsReadKey     = "libra_follows_last_read_at"
 )
 
 type ptSeenValue struct {
@@ -476,6 +563,68 @@ func (s *Store) SetLibraFirstRunDone() error {
 			return err
 		}
 		return b.Put([]byte(libraFirstRunKey), []byte("1"))
+	})
+}
+
+// LibraFollowsFirstRunDone reports whether the follow-feed loop has recorded
+// its initial window.
+func (s *Store) LibraFollowsFirstRunDone() (bool, error) {
+	return s.metaFlag(libraFollowsFirstRunKey)
+}
+
+// SetLibraFollowsFirstRunDone records the follow-feed baseline.
+func (s *Store) SetLibraFollowsFirstRunDone() error {
+	return s.setMetaFlag(libraFollowsFirstRunKey)
+}
+
+// LastLibraFollowRead returns the cursor sent to the follow unread-count
+// endpoint. A zero value means no cursor has been recorded yet.
+func (s *Store) LastLibraFollowRead() (time.Time, error) {
+	return s.metaTime(libraFollowsReadKey, "last 2libra follow read")
+}
+
+// SetLibraFollowRead records the follow-feed cursor after a successful push.
+func (s *Store) SetLibraFollowRead(at time.Time) error {
+	if s.db == nil {
+		return nil
+	}
+	if err := s.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(metaBucket)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(libraFollowsReadKey), []byte(strconv.FormatInt(at.Unix(), 10)))
+	}); err != nil {
+		return fmt.Errorf("store: set 2libra follow read: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) metaFlag(key string) (bool, error) {
+	if s.db == nil {
+		return false, nil
+	}
+	var done bool
+	err := s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(metaBucket)
+		if b != nil && b.Get([]byte(key)) != nil {
+			done = true
+		}
+		return nil
+	})
+	return done, err
+}
+
+func (s *Store) setMetaFlag(key string) error {
+	if s.db == nil {
+		return nil
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(metaBucket)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(key), []byte("1"))
 	})
 }
 

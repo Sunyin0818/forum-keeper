@@ -114,14 +114,17 @@ func (s *fakeState) Mark(ids []int) error {
 func (s *fakeState) Count() (int, error) { return len(s.seen), nil }
 
 type fakeNotifier struct {
-	batches      [][]int
-	alerts       []string
-	startups     [][]string
-	checkins     [][]feishu.CheckinEntry
-	groups       []string
-	siteMessages [][]feishu.SiteMessage
-	libraBatches [][]libra.Notification
-	err          error
+	batches            [][]int
+	alerts             []string
+	startups           [][]string
+	checkins           [][]feishu.CheckinEntry
+	groups             []string
+	siteMessages       [][]feishu.SiteMessage
+	libraBatches       [][]libra.Notification
+	libraNotify        chan []libra.Notification
+	libraFollowBatches [][]libra.FollowItem
+	libraFollowNotify  chan []libra.FollowItem
+	err                error
 
 	// checkinCalls counts every Checkin attempt, including rejected ones.
 	checkinCalls int
@@ -184,6 +187,26 @@ func (n *fakeNotifier) LibraNotify(_ context.Context, items []libra.Notification
 		return n.err
 	}
 	n.libraBatches = append(n.libraBatches, items)
+	if n.libraNotify != nil {
+		select {
+		case n.libraNotify <- items:
+		default:
+		}
+	}
+	return nil
+}
+
+func (n *fakeNotifier) LibraFollowNotify(_ context.Context, items []libra.FollowItem, _ string) error {
+	if n.err != nil {
+		return n.err
+	}
+	n.libraFollowBatches = append(n.libraFollowBatches, items)
+	if n.libraFollowNotify != nil {
+		select {
+		case n.libraFollowNotify <- items:
+		default:
+		}
+	}
 	return nil
 }
 
@@ -543,7 +566,7 @@ func TestStartupLinesDoNotLeakProxyCredentials(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://alice:s3cret@proxy.internal:7897")
 
 	a := NewWithDeps(baseConfig(), nopLogger(), false, &fakeFetcher{}, newFakeState(), &fakeNotifier{})
-	lines := strings.Join(a.startupLines(), "\n")
+	lines := strings.Join(a.startupLines(-1), "\n")
 
 	for _, secret := range []string{"alice", "s3cret", "proxy.internal"} {
 		if strings.Contains(lines, secret) {
@@ -743,7 +766,7 @@ func TestRemindersDisabledStartupLines(t *testing.T) {
 		t.Fatal("RemindersEnabled should be false without V2EX_TOKEN")
 	}
 
-	lines := strings.Join(a.startupLines(), "\n")
+	lines := strings.Join(a.startupLines(-1), "\n")
 	if !strings.Contains(lines, "提醒: 未启用") {
 		t.Fatalf("startup lines should say reminders are off:\n%s", lines)
 	}

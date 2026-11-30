@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sunyin0818/forum-keeper/internal/checkin"
@@ -82,6 +83,7 @@ type Notifier interface {
 	CheckinGroup(ctx context.Context, group string, entries []feishu.CheckinEntry) error
 	SiteMessages(ctx context.Context, messages []feishu.SiteMessage) error
 	LibraNotify(ctx context.Context, items []libra.Notification, webBase string) error
+	LibraFollowNotify(ctx context.Context, items []libra.FollowItem, webBase string) error
 }
 
 // rateLimiter is implemented by the real client; used only for logging.
@@ -120,9 +122,12 @@ type App struct {
 
 	// libra is nil until an OAuth client is configured. libraStopped is set
 	// when the token or scope is terminal: only a new authorization fixes it.
-	libra         *libra.Client
-	libraStopped  bool
-	libraFailures int
+	// The notification stream and the follow-feed loop run concurrently, so
+	// the shared stop flag and their failure counters are atomic.
+	libra               *libra.Client
+	libraStopped        atomic.Bool
+	libraFailures       atomic.Int32
+	libraFollowFailures atomic.Int32
 }
 
 // New builds an App from configuration, opening the state database and HTTP
@@ -144,6 +149,11 @@ func New(cfg *config.Config, logger *slog.Logger, dryRun bool) (*App, error) {
 	if pruner, ok := st.(interface{ PruneLibraSeen(time.Time) error }); ok {
 		if err := pruner.PruneLibraSeen(time.Now().Add(-90 * 24 * time.Hour)); err != nil {
 			logger.Warn("prune 2libra notification state", "err", err)
+		}
+	}
+	if pruner, ok := st.(interface{ PruneLibraFollowsSeen(time.Time) error }); ok {
+		if err := pruner.PruneLibraFollowsSeen(time.Now().Add(-90 * 24 * time.Hour)); err != nil {
+			logger.Warn("prune 2libra follow state", "err", err)
 		}
 	}
 	ptSites, err := loadPTSites(cfg, logger, dryRun)
@@ -191,6 +201,11 @@ func (a *App) LibraConfigured() bool { return a.cfg.Libra.ClientID != "" }
 // LibraRemindersEnabled reports whether the 2libra reminder loop can run.
 func (a *App) LibraRemindersEnabled() bool {
 	return a.libra != nil && a.libra.Authorized()
+}
+
+// LibraFollowsEnabled reports whether the follow-feed radar should run.
+func (a *App) LibraFollowsEnabled() bool {
+	return a.LibraRemindersEnabled() && a.cfg.Libra.Follows.Enabled
 }
 
 // loadPTSites builds one client per configured tracker. A malformed site is a
@@ -408,6 +423,9 @@ func (a *App) CheckConfig() error {
 	switch {
 	case a.LibraRemindersEnabled():
 		a.log.Info("2libra reminders", "status", "authorized")
+		if a.LibraFollowsEnabled() {
+			a.log.Info("2libra follow feed", "status", "enabled", "interval", a.cfg.Libra.Follows.Interval.String())
+		}
 	case a.LibraConfigured():
 		a.log.Info("2libra reminders", "status", "configured, no token (run --libra-auth)")
 	default:
@@ -474,7 +492,19 @@ func (a *App) NotifyStartup(ctx context.Context, force bool) error {
 		}
 	}
 
-	lines := a.startupLines()
+	unread := -1
+	if a.LibraRemindersEnabled() {
+		// Keep the startup card fast even when 2libra is unreachable.
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		n, err := a.libra.UnreadCount(probeCtx)
+		cancel()
+		if err != nil {
+			a.log.Debug("could not read 2libra unread count", "err", err)
+		} else {
+			unread = n
+		}
+	}
+	lines := a.startupLines(unread)
 	if a.dryRun {
 		a.log.Info("dry-run: would send startup message", "lines", lines)
 		return nil
@@ -489,7 +519,7 @@ func (a *App) NotifyStartup(ctx context.Context, force bool) error {
 	return nil
 }
 
-func (a *App) startupLines() []string {
+func (a *App) startupLines(unread int) []string {
 	version := a.version
 	if version == "" {
 		version = "dev"
@@ -503,7 +533,14 @@ func (a *App) startupLines() []string {
 		lines = append(lines, fmt.Sprintf("PT 站点: %d 个 · 消息轮询 %s", len(a.ptRunner.Sites()), a.ptPollInterval))
 	}
 	if a.LibraRemindersEnabled() {
-		lines = append(lines, "2libra 提醒: 已授权")
+		line := "2libra 提醒: 已授权"
+		if unread >= 0 {
+			line += fmt.Sprintf(" · 未读 %d", unread)
+		}
+		if a.LibraFollowsEnabled() {
+			line += " · 关注流开"
+		}
+		lines = append(lines, line)
 	} else if a.LibraConfigured() {
 		lines = append(lines, "2libra 提醒: 未授权（运行 --libra-auth）")
 	}
@@ -599,7 +636,10 @@ func (a *App) Run(ctx context.Context) error {
 		go a.ptMessageLoop(ctx)
 	}
 	if a.LibraRemindersEnabled() {
-		go a.libraPollLoop(ctx)
+		go a.libraStreamLoop(ctx)
+		if a.LibraFollowsEnabled() {
+			go a.libraFollowsLoop(ctx)
+		}
 	} else if a.LibraConfigured() {
 		a.log.Warn("2libra OAuth is configured but no token is stored; run --libra-auth")
 	}
@@ -1282,7 +1322,17 @@ type libraState interface {
 	SetLibraFirstRunDone() error
 }
 
-// libraPageSize is the maximum limit accepted by /v1/me/notifications.
+// libraFollowState is the dedupe and cursor surface for the follow-feed radar.
+type libraFollowState interface {
+	FilterNewLibraFollows(ids []string) ([]string, error)
+	MarkLibraFollows(ids []string) error
+	LibraFollowsFirstRunDone() (bool, error)
+	SetLibraFollowsFirstRunDone() error
+	LastLibraFollowRead() (time.Time, error)
+	SetLibraFollowRead(at time.Time) error
+}
+
+// libraPageSize is the maximum limit accepted by the 2libra list endpoints.
 const libraPageSize = 50
 
 // PollLibraOnce fetches the newest notification pages, pushes the unseen ones
@@ -1392,6 +1442,18 @@ func (a *App) PollLibraOnce(ctx context.Context) (int, error) {
 	}
 	a.log.Info("pushed 2libra notifications", "count", len(fresh))
 
+	if a.cfg.Libra.MarkRead {
+		ids := make([]string, 0, len(fresh))
+		for _, it := range fresh {
+			ids = append(ids, it.ID)
+		}
+		if err := a.libra.MarkNotificationsRead(ctx, ids); err != nil {
+			// The card is already delivered; a failed badge update must not
+			// make the same notifications get pushed again.
+			a.log.Warn("could not mark 2libra notifications read", "err", err)
+		}
+	}
+
 	if err := st.MarkLibra(newIDs); err != nil {
 		return len(fresh), err
 	}
@@ -1446,13 +1508,215 @@ func (a *App) passLibraFilter(it libra.Notification) bool {
 	return false
 }
 
-func (a *App) libraPollLoop(ctx context.Context) {
+// PollLibraFollowsOnce checks the follow-feed unread count, fetches the first
+// page when it changed, and pushes the unseen activities. It advances the
+// read cursor only after the card was accepted.
+func (a *App) PollLibraFollowsOnce(ctx context.Context) (int, error) {
+	if a.libra == nil {
+		return 0, errors.New("2libra reminders are not configured")
+	}
+	st, ok := a.state.(libraFollowState)
+	if !ok {
+		return 0, errors.New("state store does not support the 2libra follow feed")
+	}
+
+	lastRead, err := st.LastLibraFollowRead()
+	if err != nil {
+		return 0, err
+	}
+	if !lastRead.IsZero() {
+		unread, err := a.libra.FollowsUnreadCount(ctx, lastRead)
+		if err != nil {
+			return 0, err
+		}
+		if unread == 0 {
+			return 0, nil
+		}
+	}
+
+	feed, err := a.libra.FollowsTimeline(ctx, 1, libraPageSize)
+	if err != nil {
+		return 0, err
+	}
+	items := feed.Items
+	keys := make([]string, 0, len(items))
+	for _, it := range items {
+		if key := it.Key(); key != "" {
+			keys = append(keys, key)
+		}
+	}
+	cursor := followCursor(items, lastRead, time.Now())
+
+	firstRunDone, err := st.LibraFollowsFirstRunDone()
+	if err != nil {
+		return 0, err
+	}
+	if len(items) == 0 {
+		if a.dryRun {
+			a.log.Debug("dry-run: no 2libra follow activity")
+			return 0, nil
+		}
+		if err := st.MarkLibraFollows(keys); err != nil {
+			return 0, err
+		}
+		if !firstRunDone {
+			if err := st.SetLibraFollowsFirstRunDone(); err != nil {
+				return 0, err
+			}
+		}
+		return 0, st.SetLibraFollowRead(cursor)
+	}
+
+	newKeys, err := st.FilterNewLibraFollows(keys)
+	if err != nil {
+		return 0, err
+	}
+	if !firstRunDone && a.cfg.Libra.Follows.FirstRun == config.FirstRunSkip {
+		if a.dryRun {
+			a.log.Info("dry-run: first 2libra follow run would record existing activity without pushing", "count", len(keys))
+			for _, it := range items {
+				a.log.Info("dry-run: would record follow activity",
+					"key", it.Key(), "kind", it.Kind(), "actor", it.Actor(), "title", it.Title())
+			}
+			return 0, nil
+		}
+		a.log.Info("first 2libra follow run: recording existing activity without pushing", "count", len(keys))
+		if err := st.MarkLibraFollows(keys); err != nil {
+			return 0, err
+		}
+		if err := st.SetLibraFollowsFirstRunDone(); err != nil {
+			return 0, err
+		}
+		// Baseline at now: existing activity is deliberately skipped, so an
+		// item timestamp would leave the unread count permanently non-zero.
+		return 0, st.SetLibraFollowRead(time.Now())
+	}
+
+	isNew := make(map[string]struct{}, len(newKeys))
+	for _, key := range newKeys {
+		isNew[key] = struct{}{}
+	}
+	fresh := make([]libra.FollowItem, 0, len(newKeys))
+	for _, it := range items {
+		if _, ok := isNew[it.Key()]; ok {
+			fresh = append(fresh, it)
+		}
+	}
+
+	if a.dryRun {
+		for _, it := range fresh {
+			a.log.Info("dry-run: would push 2libra follow activity",
+				"key", it.Key(), "kind", it.Kind(), "actor", it.Actor(), "title", it.Title())
+		}
+		return len(fresh), nil
+	}
+
+	if len(fresh) > 0 {
+		if err := a.bot.LibraFollowNotify(ctx, fresh, a.libra.WebBase()); err != nil {
+			return 0, fmt.Errorf("push 2libra follow activity: %w", err)
+		}
+		a.log.Info("pushed 2libra follow activity", "count", len(fresh))
+	}
+
+	if err := st.MarkLibraFollows(keys); err != nil {
+		return len(fresh), err
+	}
+	if !firstRunDone {
+		if err := st.SetLibraFollowsFirstRunDone(); err != nil {
+			return len(fresh), err
+		}
+	}
+	if err := st.SetLibraFollowRead(cursor); err != nil {
+		return len(fresh), err
+	}
+	return len(fresh), nil
+}
+
+// followCursor advances to the newest item the server returned. Using the
+// item timestamp instead of wall-clock now keeps activities that arrive while
+// the card is being sent from being skipped.
+func followCursor(items []libra.FollowItem, lastRead, now time.Time) time.Time {
+	var latest time.Time
+	for _, it := range items {
+		if t := it.Created(); t.After(latest) {
+			latest = t
+		}
+	}
+	switch {
+	case latest.IsZero():
+		return now
+	case latest.Before(lastRead):
+		return now
+	case latest.After(now):
+		return now
+	default:
+		return latest.Add(time.Second)
+	}
+}
+
+// libraStreamMinBackoff / libraStreamMaxBackoff are the documented reconnect
+// schedule for the notification stream (5s doubling to 60s).
+const (
+	libraStreamMinBackoff = 5 * time.Second
+	libraStreamMaxBackoff = 60 * time.Second
+)
+
+// libraStreamLoop keeps the SSE connection open. The frame carries no content,
+// so a ready/reconnect or notification_update triggers one list fetch. Every
+// reconnect also fetches once to cover events missed while disconnected.
+func (a *App) libraStreamLoop(ctx context.Context) {
+	_ = a.pollLibraAndLog(ctx)
+	backoff := libraStreamMinBackoff
 	for {
-		a.pollLibraAndLog(ctx)
-		if a.libraStopped || ctx.Err() != nil {
+		if a.libraStopped.Load() || ctx.Err() != nil {
 			return
 		}
-		timer := time.NewTimer(a.cfg.Reminders.Interval)
+		started := time.Now()
+		var pollErr error
+		err := a.libra.Stream(ctx, func(ev libra.StreamEvent) bool {
+			switch ev {
+			case libra.StreamReady, libra.StreamNotificationUpdate:
+				if pollErr = a.pollLibraAndLog(ctx); pollErr != nil {
+					// Keep the stream from spinning on updates we cannot
+					// fetch: drop it and use the reconnect backoff to retry.
+					return false
+				}
+			}
+			return !a.libraStopped.Load() && ctx.Err() == nil
+		})
+		if a.libraStopped.Load() || ctx.Err() != nil {
+			return
+		}
+		if pollErr != nil {
+			err = pollErr
+		}
+		if err == nil {
+			return
+		}
+		if errors.Is(err, libra.ErrUnauthorized) || errors.Is(err, libra.ErrInsufficientScope) {
+			a.stopLibraPolling(ctx, err)
+			return
+		}
+		if time.Since(started) >= time.Minute {
+			backoff = libraStreamMinBackoff
+		}
+		wait := backoff
+		var apiErr *libra.APIError
+		if errors.As(err, &apiErr) && apiErr.RetryAfter > wait {
+			wait = apiErr.RetryAfter
+		}
+		if errors.Is(err, libra.ErrStreamReconnect) {
+			a.log.Debug("2libra stream reconnect", "retry_in", wait)
+		} else {
+			a.log.Warn("2libra stream disconnected", "err", err, "retry_in", wait)
+		}
+		if backoff < libraStreamMaxBackoff {
+			backoff *= 2
+			if backoff > libraStreamMaxBackoff {
+				backoff = libraStreamMaxBackoff
+			}
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -1462,35 +1726,82 @@ func (a *App) libraPollLoop(ctx context.Context) {
 	}
 }
 
-func (a *App) pollLibraAndLog(ctx context.Context) {
-	if a.libra == nil || a.libraStopped {
-		return
+func (a *App) pollLibraAndLog(ctx context.Context) error {
+	if a.libra == nil || a.libraStopped.Load() {
+		return nil
 	}
 	n, err := a.PollLibraOnce(ctx)
 	if err == nil {
-		a.libraFailures = 0
+		a.libraFailures.Store(0)
 		if n > 0 {
 			a.log.Info("2libra poll pushed", "count", n)
 		}
-		return
+		return nil
 	}
 	if errors.Is(err, libra.ErrUnauthorized) || errors.Is(err, libra.ErrInsufficientScope) {
 		a.stopLibraPolling(ctx, err)
-		return
+		return err
 	}
-	a.libraFailures++
-	if a.libraFailures == 1 || a.libraFailures%10 == 0 {
-		a.log.Error("2libra poll failed", "err", err, "consecutive_failures", a.libraFailures)
+	fails := a.libraFailures.Add(1)
+	if fails == 1 || fails%10 == 0 {
+		a.log.Error("2libra poll failed", "err", err, "consecutive_failures", fails)
 	}
+	return err
+}
+
+// libraFollowsLoop polls the follow-feed unread count. The list is only
+// fetched when something new is waiting, so a quiet feed costs one request per
+// interval.
+func (a *App) libraFollowsLoop(ctx context.Context) {
+	_ = a.pollLibraFollowsAndLog(ctx)
+	interval := a.cfg.Libra.Follows.Interval
+	if interval < time.Minute {
+		interval = 10 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if a.libraStopped.Load() {
+				return
+			}
+			_ = a.pollLibraFollowsAndLog(ctx)
+		}
+	}
+}
+
+func (a *App) pollLibraFollowsAndLog(ctx context.Context) error {
+	if a.libra == nil || a.libraStopped.Load() {
+		return nil
+	}
+	n, err := a.PollLibraFollowsOnce(ctx)
+	if err == nil {
+		a.libraFollowFailures.Store(0)
+		if n > 0 {
+			a.log.Info("2libra follow poll pushed", "count", n)
+		}
+		return nil
+	}
+	if errors.Is(err, libra.ErrUnauthorized) || errors.Is(err, libra.ErrInsufficientScope) {
+		a.stopLibraPolling(ctx, err)
+		return err
+	}
+	nFailures := a.libraFollowFailures.Add(1)
+	if nFailures == 1 || nFailures%10 == 0 {
+		a.log.Error("2libra follow poll failed", "err", err, "consecutive_failures", nFailures)
+	}
+	return err
 }
 
 // stopLibraPolling reports the one failure retrying cannot fix and leaves the
 // loop. Only a new authorization (and a restart) restores reminders.
 func (a *App) stopLibraPolling(ctx context.Context, cause error) {
-	if a.libraStopped {
+	if !a.libraStopped.CompareAndSwap(false, true) {
 		return
 	}
-	a.libraStopped = true
 	text := "2libra 提醒已停止：授权已失效。请运行 --libra-auth 重新授权后重启。"
 	if errors.Is(cause, libra.ErrInsufficientScope) {
 		text = "2libra 提醒已停止：授权缺少 read:me 权限。请在 2libra「授权应用」重新授权后运行 --libra-auth，再重启。"

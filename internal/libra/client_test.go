@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -170,6 +171,225 @@ func TestNotificationToleratesOddPayload(t *testing.T) {
 	}
 	if n.Payload.PostTitle != "" {
 		t.Fatalf("payload should be empty, got %+v", n.Payload)
+	}
+}
+
+func TestPublicClientOmitsSecret(t *testing.T) {
+	var exchangeSecret, refreshSecret bool
+	var sawExchange, sawRefresh bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/me/summary" {
+			if r.Header.Get("Authorization") != "Bearer at2" {
+				t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+			}
+			w.Write([]byte(`{"c":0,"d":{"id":"u1","username":"alice"},"m":"ok"}`))
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		_, hasSecret := r.Form["client_secret"]
+		switch r.Form.Get("grant_type") {
+		case "authorization_code":
+			sawExchange = true
+			exchangeSecret = hasSecret
+			w.Write([]byte(`{"c":0,"d":{"access_token":"at1","refresh_token":"rt1","expires_in":3600,"scope":"profile read:me"}}`))
+		case "refresh_token":
+			sawRefresh = true
+			refreshSecret = hasSecret
+			w.Write([]byte(`{"c":0,"d":{"access_token":"at2","refresh_token":"rt2","expires_in":3600,"scope":"profile read:me"}}`))
+		default:
+			t.Errorf("grant_type = %q", r.Form.Get("grant_type"))
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	c.cfg.ClientSecret = ""
+	if err := c.Exchange(context.Background(), "code1", "verifier1"); err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	c.mu.Lock()
+	c.token.ExpiresAt = time.Now().Add(-time.Minute)
+	c.mu.Unlock()
+	if _, err := c.Summary(context.Background()); err != nil {
+		t.Fatalf("Summary after forced refresh: %v", err)
+	}
+	if !sawExchange || !sawRefresh {
+		t.Fatalf("requests: exchange=%v refresh=%v", sawExchange, sawRefresh)
+	}
+	if exchangeSecret || refreshSecret {
+		t.Fatalf("public client sent client_secret: exchange=%v refresh=%v", exchangeSecret, refreshSecret)
+	}
+}
+
+func TestStreamReportsFramesAndReconnect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/me/notifications/stream" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		if r.URL.Query().Get("access_token") != "" {
+			t.Error("token must not be sent in the query")
+		}
+		if r.Header.Get("Authorization") != "Bearer at" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("Accept") != "text/event-stream" {
+			t.Errorf("Accept = %q", r.Header.Get("Accept"))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write([]byte("data: {\"type\":\"ready\"}\n\n"))
+		w.Write([]byte("retry: 25000\n\n"))
+		w.Write([]byte("data: {\"type\":\"notification_update\"}\n\n"))
+		w.Write([]byte("data: {\"type\":\"unknown\"}\n\n"))
+		w.Write([]byte("data: {\"type\":\"reconnect\"}\n\n"))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	c.token = Token{AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(time.Hour)}
+	var got []StreamEvent
+	err := c.Stream(context.Background(), func(ev StreamEvent) bool {
+		got = append(got, ev)
+		return true
+	})
+	if !errors.Is(err, ErrStreamReconnect) {
+		t.Fatalf("Stream err = %v, want ErrStreamReconnect", err)
+	}
+	want := []StreamEvent{StreamReady, StreamNotificationUpdate, StreamReconnect}
+	if len(got) != len(want) {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("events = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestStreamRetryAfterOnRateLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"c":429,"code":"rate_limited","m":"too many","d":null,"retry_after":37}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	c.token = Token{AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(time.Hour)}
+	err := c.Stream(context.Background(), nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "rate_limited" || apiErr.RetryAfter != 37*time.Second {
+		t.Fatalf("err = %#v", err)
+	}
+}
+
+func TestFollowsTimelineParsesItems(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/me/follows/timeline" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		if r.URL.Query().Get("page") != "1" || r.URL.Query().Get("limit") != "50" {
+			t.Errorf("query = %s", r.URL.RawQuery)
+		}
+		w.Write([]byte(`{"c":0,"d":{"items":[
+			{"type":"post","created_at":"2026-11-15T10:00:00.000Z",
+			 "post":{"id":"p1","short_id":"s1","title":"新帖子","author":{"id":"u1","username":"alice"},"node":{"slug":"work","name":"职场"}}},
+			{"type":"comment","created_at":"2026-11-15T11:00:00.000Z",
+			 "comment":{"id":"c1","content":"评论正文","author":{"id":"u2","username":"bob"},
+			   "post":{"id":"p2","short_id":"s2","title":"被评论的帖子","node":{"slug":"life","name":"生活"}}}}
+		],"unread_count":2,"total":2,"page":1,"limit":50}}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	c.token = Token{AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(time.Hour)}
+	feed, err := c.FollowsTimeline(context.Background(), 1, 50)
+	if err != nil {
+		t.Fatalf("FollowsTimeline: %v", err)
+	}
+	if len(feed.Items) != 2 || feed.UnreadCount != 2 {
+		t.Fatalf("feed = %+v", feed)
+	}
+	post, comment := feed.Items[0], feed.Items[1]
+	if post.Key() != "post:p1" || post.Actor() != "alice" || post.Kind() != "post" {
+		t.Errorf("post = %+v key=%q actor=%q kind=%q", post, post.Key(), post.Actor(), post.Kind())
+	}
+	if got, want := post.Link("https://2libra.com"), "https://2libra.com/post/work/s1"; got != want {
+		t.Errorf("post link = %q, want %q", got, want)
+	}
+	if comment.Key() != "comment:c1" || comment.Actor() != "bob" || comment.Body() != "评论正文" {
+		t.Errorf("comment = %+v", comment)
+	}
+	if got, want := comment.Link("https://2libra.com"), "https://2libra.com/post/life/s2?commentId=c1"; got != want {
+		t.Errorf("comment link = %q, want %q", got, want)
+	}
+	if comment.Created().IsZero() {
+		t.Error("comment created_at was not parsed")
+	}
+}
+
+func TestFollowsUnreadCountAndNotificationCount(t *testing.T) {
+	var query string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/me/follows/unread-count":
+			query = r.URL.Query().Get("last_read_at")
+			w.Write([]byte(`{"c":0,"d":{"unread_count":3}}`))
+		case "/api/v1/me/notifications/unread-count":
+			w.Write([]byte(`{"c":0,"d":{"unread_count":7}}`))
+		default:
+			t.Errorf("path = %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	c.token = Token{AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(time.Hour)}
+	lastRead := time.Date(2026, 11, 15, 9, 30, 0, 0, time.UTC)
+	n, err := c.FollowsUnreadCount(context.Background(), lastRead)
+	if err != nil || n != 3 {
+		t.Fatalf("FollowsUnreadCount = %d, %v", n, err)
+	}
+	if query != "2026-11-15T09:30:00Z" {
+		t.Fatalf("last_read_at = %q", query)
+	}
+	unread, err := c.UnreadCount(context.Background())
+	if err != nil || unread != 7 {
+		t.Fatalf("UnreadCount = %d, %v", unread, err)
+	}
+}
+
+func TestMarkNotificationsReadChunks(t *testing.T) {
+	var sizes []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/me/notifications/read" || r.Method != http.MethodPost {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type = %q", got)
+		}
+		var body struct {
+			ID []string `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		sizes = append(sizes, len(body.ID))
+		w.Write([]byte(`{"c":0,"d":{"ok":true}}`))
+	}))
+	defer srv.Close()
+
+	ids := make([]string, 150)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("id-%d", i)
+	}
+	c := newTestClient(t, srv.URL)
+	c.token = Token{AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Now().Add(time.Hour)}
+	if err := c.MarkNotificationsRead(context.Background(), ids); err != nil {
+		t.Fatalf("MarkNotificationsRead: %v", err)
+	}
+	if len(sizes) != 2 || sizes[0] != 100 || sizes[1] != 50 {
+		t.Fatalf("chunk sizes = %v", sizes)
 	}
 }
 

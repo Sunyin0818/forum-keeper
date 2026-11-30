@@ -8,7 +8,7 @@
 cmd/forum-keeper/   入口与命令行参数
 internal/config/    config.yaml 解析、默认值与环境变量覆盖
 internal/v2ex/      V2EX API 2.0 客户端（提醒）
-internal/libra/     2libra v1 客户端（OAuth、令牌刷新、通知）
+internal/libra/     2libra v1 客户端（OAuth、令牌刷新、SSE 通知）
 internal/checkin/   签到（V2EX / 2libra）+ 调度
 internal/ptsite/    PT 通用签到 / NexusPHP 站内信 / 去重与重试 + 内置预设
 internal/feishu/    飞书 webhook 与卡片渲染
@@ -90,7 +90,8 @@ HTTP 一律用 `httptest`，端到端用 `scripts/smoke.sh` + `scripts/mockserve
   「今天已签」，重启补发。
 - 每天只签一次、只发一张卡；PT 站点各自记录状态，一个站失败不挡其他站。
 - 状态库是 bbolt（`server.state_path`，默认 `state.db`，0600）。`seen` / `pt_checkin` /
-  `pt_seen` / `pt_pending` / `pt_card` / `libra_seen` 各桶的语义由 `internal/store` 集中管理。
+  `pt_seen` / `pt_pending` / `pt_card` / `libra_seen` / `libra_follows_seen` 各桶的语义
+  由 `internal/store` 集中管理；`libra_follows_seen` 的 value 带时间戳，用于 90 天清理。
   丢状态只会导致重推/重试，不应影响凭据。
 - 配置目录只读、状态目录可写：容器里 `/config` 是 `:ro`，持久状态只写 `/data`
   （根文件系统只读，`/tmp` 是 tmpfs）。
@@ -99,11 +100,22 @@ HTTP 一律用 `httptest`，端到端用 `scripts/smoke.sh` + `scripts/mockserve
 
 - 配置只有一份 `config.yaml`，结构按模块分组：`feishu` / `v2ex` / `libra` / `checkin` /
   `reminders` / `notify` / `pt` / `server`。字段名就是 YAML 键。
-- 2libra 提醒走官方 OAuth：`libra.client_id` / `client_secret` / `redirect_uri` 三项同时存在
-  才启用；令牌由 `--libra-auth` 写入 `libra.token_file`（默认与 `state.db` 同目录的
-  `libra_token.json`，0600），进程内单飞刷新。访问令牌 1 小时、刷新令牌滑动 30 天、
-  绝对上限 90 天，到期或 `401` / `403 insufficient_scope` 只推一张卡片并停止轮询，
-  与 V2EX 令牌失效的处理一致。
+- 2libra 提醒走官方 OAuth：`libra.client_id` + `redirect_uri` 存在即启用，
+  `client_secret` 只给机密客户端；公开客户端（CLI）留空，换令牌只靠 PKCE，且
+  **不要发送空的 `client_secret`**。令牌由 `--libra-auth` 写入 `libra.token_file`
+  （默认与 `state.db` 同目录的 `libra_token.json`，0600），进程内单飞刷新。
+  访问令牌 1 小时、刷新令牌滑动 30 天、绝对上限 90 天，到期或 `401` /
+  `403 insufficient_scope` 只推一张卡片并停止，与 V2EX 令牌失效的处理一致。
+- 2libra 通知**不要轮询列表**：用 `GET /v1/me/notifications/stream`（SSE，只认
+  `Authorization` 头），收到 `notification_update` 或重连后的 `ready` 再拉一次列表。
+  断线按 5s → 60s 指数退避；服务端每 15 分钟主动断开是正常节奏。SSE 响应没有
+  `{c,m,d,t}` 信封；`429` 按 `retry_after` 退避。
+- 2libra 关注流雷达默认关闭（`libra.follows.enabled`）。开启后先查
+  `/v1/me/follows/unread-count?last_read_at=`，只有未读数大于 0 才拉
+  `/v1/me/follows/timeline`；条目按 `post:<id>` / `comment:<id>` 去重，卡片发送成功
+  后才推进 `libra_follows_last_read_at`。首次运行 `skip` 只记录不补推历史。
+- `libra.mark_read` 默认关闭；开启后只在卡片发送成功时把本次推送的 id 传给
+  `POST /v1/me/notifications/read`（每 100 条一批），标记失败不能让同一条重推。
 - YAML 解析用 `yaml.Decoder` + `KnownFields(true)`：**拼错的键直接报错**，不静默忽略。
 - 只写要改的项，其余走 `config.Default()` 的默认值。新增配置项要同时更新
   `config.example.yaml` 和 README 表格。
@@ -119,8 +131,8 @@ HTTP 一律用 `httptest`，端到端用 `scripts/smoke.sh` + `scripts/mockserve
 
 ### 飞书卡片与隐私
 
-- V2EX 通知、PT 站内信正文都来自他人，**必须用 `plain_text` 渲染**，禁止放进
-  `lark_md`（否则可注入链接或 `<at id=all>`）。
+- V2EX 通知、PT 站内信、2libra 通知/关注流正文都来自他人，**必须用 `plain_text`
+  渲染**，禁止放进 `lark_md`（否则可注入链接或 `<at id=all>`）。
 - 错误信息进卡片或日志前要脱敏：webhook URL 是凭据，统一走
   `feishu.RedactWebhook`；不要把 cookie/token 拼进 `Detail`。
 - 卡片内容与条数上限（10 条）是用户可见契约，改文案或布局要同步更新
