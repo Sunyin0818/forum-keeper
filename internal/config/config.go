@@ -30,12 +30,14 @@ const (
 	// Web origin used by the V2EX daily-bonus mission. The API token does not
 	// authenticate this page; it needs the A2 session cookie.
 	DefaultV2EXWebBaseURL = "https://www.v2ex.com"
-	// 2libra forum origin, used by the check-in POST /api/sign.
+	// 2libra forum origin, used by the v1 daily check-in
+	// (POST /api/v1/me/sign) and the OAuth endpoints.
 	DefaultLibraBaseURL = "https://2libra.com"
-	// DefaultLibraScopes covers the reminders (profile + read:me). The
-	// check-in scopes read:economy / write:economy are intentionally not
-	// requested until the check-in actually moves to the v1 endpoint.
-	DefaultLibraScopes = "profile read:me"
+	// DefaultLibraScopes covers the reminders (profile + read:me) and the daily
+	// check-in (read:economy / write:economy). A token issued while only the
+	// reminder scopes were requested keeps working: the check-in falls back to
+	// the site cookie until --libra-auth runs again.
+	DefaultLibraScopes = "profile read:me read:economy write:economy"
 
 	// DefaultDailyCheckinTime is the local time of the daily check-in run. It sits
 	// after 08:00 UTC+8 on purpose: V2EX opens its mission day at 08:00, so an

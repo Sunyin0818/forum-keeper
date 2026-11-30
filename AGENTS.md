@@ -64,8 +64,10 @@ HTTP 一律用 `httptest`，端到端用 `scripts/smoke.sh` + `scripts/mockserve
 - **不依赖 GitHub Actions 运行时**。Actions 只负责测试、构建镜像和发布。
 - PT 功能默认关闭：`pt.sites` 为空即关闭。
 - 凭据存在即启用对应功能；不要新增「空值也算启用」的隐式开关。
-- 2libra 提醒与签到是两条独立路径：提醒用 OAuth v1，签到仍是旧的 cookie 接口。
-  不要把 `write:economy` 加进默认 scope；提醒只需要 `profile read:me`。
+- 2libra 提醒与签到都走 OAuth v1：提醒是通知 SSE 与关注流，签到是
+  `POST /api/v1/me/sign`（scope `write:economy`）。默认 scope 含
+  `read:economy write:economy`；令牌没有金币权限时签到回退到站点 cookie
+  （`libra.cookie`），不要因为缺 scope 就把签到判成失败。
 
 ### 签到与状态
 
