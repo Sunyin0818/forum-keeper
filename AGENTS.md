@@ -66,8 +66,8 @@ HTTP 一律用 `httptest`，端到端用 `scripts/smoke.sh` + `scripts/mockserve
 - 凭据存在即启用对应功能；不要新增「空值也算启用」的隐式开关。
 - 2libra 提醒与签到都走 OAuth v1：提醒是通知 SSE 与关注流，签到是
   `POST /api/v1/me/sign`（scope `write:economy`）。默认 scope 含
-  `read:economy write:economy`；令牌没有金币权限时签到回退到站点 cookie
-  （`libra.cookie`），不要因为缺 scope 就把签到判成失败。
+  `read:economy write:economy`；没有 OAuth 令牌就没有 2libra 签到，**不要**
+  再加回站点 cookie 那条路（`/api/sign` 只认浏览器会话，过期无预警）。
 
 ### 签到与状态
 

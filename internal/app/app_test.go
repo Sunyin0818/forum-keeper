@@ -786,12 +786,14 @@ func TestBuildCheckinSitesHonoursCredentials(t *testing.T) {
 		t.Fatalf("expected 1 site, got %d", len(v2only))
 	}
 
-	both := buildCheckinSites(&config.Config{
+	// The 2libra site comes from the OAuth token (SetLibraClient), never from
+	// the configuration: no credential here may add one.
+	withLibraCreds := buildCheckinSites(&config.Config{
 		V2EX:  config.V2EXConfig{Cookie: "A2=x"},
-		Libra: config.LibraConfig{Cookie: "access_token=y"},
+		Libra: config.LibraConfig{ClientID: "cid", RedirectURI: "http://127.0.0.1:8973/callback"},
 	})
-	if len(both) != 2 {
-		t.Fatalf("expected 2 sites, got %d", len(both))
+	if len(withLibraCreds) != 1 {
+		t.Fatalf("expected 1 site from config alone, got %d", len(withLibraCreds))
 	}
 }
 

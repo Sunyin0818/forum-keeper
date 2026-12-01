@@ -196,22 +196,16 @@ func (a *App) SetLibraClient(c *libra.Client) {
 	a.useLibraCheckinSite()
 }
 
-// useLibraCheckinSite swaps the cookie signer for the OAuth one. Without a
-// token the cookie signer (if configured) stays in place, so a host that has
-// not run --libra-auth yet keeps signing in.
+// useLibraCheckinSite attaches the OAuth signer once a token is on disk. With
+// no token there is no 2libra check-in at all: the cookie path is gone.
 func (a *App) useLibraCheckinSite() {
 	if a.libra == nil || !a.libra.Authorized() {
 		return
 	}
-	for i, site := range a.sites {
-		if site.Name() != "2libra" {
-			continue
-		}
+	for _, site := range a.sites {
 		if _, already := site.(*libraCheckinSite); already {
 			return
 		}
-		a.sites[i] = &libraCheckinSite{client: a.libra, fallback: site}
-		return
 	}
 	a.sites = append(a.sites, &libraCheckinSite{client: a.libra})
 }
@@ -296,14 +290,12 @@ func (a *App) SetPTSites(sites []*ptsite.Site) {
 
 // buildCheckinSites turns credentials in the configuration into sites. A site
 // is enabled exactly when its credential is present, so an existing deployment
-// that never configured check-in keeps working unchanged.
+// that never configured check-in keeps working unchanged. The 2libra site is
+// attached later by SetLibraClient, once an OAuth token is on disk.
 func buildCheckinSites(cfg *config.Config) []checkin.Site {
 	var sites []checkin.Site
 	if cfg.V2EX.Cookie != "" {
 		sites = append(sites, checkin.NewV2EXSite(cfg.V2EX.Cookie, cfg.V2EX.WebBaseURL, cfg.Server.HTTPTimeout))
-	}
-	if cfg.Libra.Cookie != "" {
-		sites = append(sites, checkin.NewLibraSite(cfg.Libra.Cookie, cfg.Libra.BaseURL, cfg.Server.HTTPTimeout))
 	}
 	return sites
 }
@@ -314,12 +306,11 @@ func (a *App) SetCheckinSites(sites []checkin.Site) {
 }
 
 // libraCheckinSite claims the 2libra daily check-in through the open API
-// (POST /api/v1/me/sign) with the OAuth token. The site cookie stays as a
-// fallback: an authorization issued before the economy scopes were requested
-// keeps working while the token is not re-issued.
+// (POST /api/v1/me/sign) with the OAuth token. There is no cookie signer: the
+// site's /api/sign only accepts a browser session, and its cookie expires
+// without warning, while the OAuth token refreshes itself.
 type libraCheckinSite struct {
-	client   *libra.Client
-	fallback checkin.Site
+	client *libra.Client
 }
 
 func (s *libraCheckinSite) Name() string { return "2libra" }
@@ -333,17 +324,8 @@ func (s *libraCheckinSite) SignIn(ctx context.Context) checkin.Result {
 	case err == nil:
 		return checkin.Result{Site: s.Name(), Status: checkin.StatusSuccess, Detail: libraSignDetail("签到成功", res), At: now}
 	case errors.Is(err, libra.ErrInsufficientScope):
-		if s.fallback != nil {
-			res := s.fallback.SignIn(ctx)
-			if res.Status == checkin.StatusFailed {
-				// Both paths are dead: say why the cookie path is still being
-				// used, otherwise the card only shows the stale cookie.
-				res.Detail += "；OAuth 缺少 write:economy，重新运行 --libra-auth 可去掉 cookie 依赖"
-			}
-			return res
-		}
 		return checkin.Result{Site: s.Name(), Status: checkin.StatusFailed, At: now,
-			Detail: "缺少金币权限（read:economy / write:economy），重新运行 --libra-auth 并勾选"}
+			Detail: "缺少金币权限（write:economy），重新运行 --libra-auth 并勾选"}
 	case errors.Is(err, libra.ErrUnauthorized):
 		return checkin.Result{Site: s.Name(), Status: checkin.StatusFailed, At: now,
 			Detail: "授权已失效，重新运行 --libra-auth"}

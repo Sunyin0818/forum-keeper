@@ -93,10 +93,9 @@ type V2EXConfig struct {
 	WebBaseURL string `yaml:"web_base_url"`
 }
 
-// LibraConfig holds the 2libra credentials. Cookie drives the legacy
-// cookie-based check-in; the OAuth fields drive the v1 reminders.
+// LibraConfig holds the 2libra OAuth credentials. One token pair drives both
+// the v1 check-in (write:economy) and the v1 reminders (profile read:me).
 type LibraConfig struct {
-	Cookie string `yaml:"cookie"`
 	// BaseURL is the 2libra origin.
 	BaseURL string `yaml:"base_url"`
 	// ClientID / ClientSecret / RedirectURI are the OAuth application
@@ -269,9 +268,6 @@ func (c *Config) applyEnvOverrides() error {
 	if v := envStr("V2EX_TOKEN", ""); v != "" {
 		c.V2EX.Token = v
 	}
-	if v := envStr("LIBRA_COOKIE", ""); v != "" {
-		c.Libra.Cookie = v
-	}
 	if v := envStr("LIBRA_CLIENT_ID", ""); v != "" {
 		c.Libra.ClientID = v
 	}
@@ -387,8 +383,8 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: feishu.webhook is required")
 	}
 	// Without any credential the service would sit there doing nothing.
-	if c.V2EX.Token == "" && c.V2EX.Cookie == "" && c.Libra.Cookie == "" && c.Libra.ClientID == "" && len(c.PT.Sites) == 0 {
-		return fmt.Errorf("config: nothing to do: set v2ex.token (reminders), v2ex.cookie/libra.cookie (check-in), libra.client_id (2libra reminders), or pt.sites")
+	if c.V2EX.Token == "" && c.V2EX.Cookie == "" && c.Libra.ClientID == "" && len(c.PT.Sites) == 0 {
+		return fmt.Errorf("config: nothing to do: set v2ex.token (reminders), v2ex.cookie (check-in), libra.client_id (2libra check-in and reminders), or pt.sites")
 	}
 	if c.Libra.ClientID != "" || c.Libra.ClientSecret != "" || c.Libra.RedirectURI != "" {
 		if c.Libra.ClientID == "" || c.Libra.RedirectURI == "" {
