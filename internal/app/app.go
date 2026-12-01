@@ -129,6 +129,11 @@ type App struct {
 	libraStopped        atomic.Bool
 	libraFailures       atomic.Int32
 	libraFollowFailures atomic.Int32
+
+	// now is the wall clock used for day keys. It is time.Now in production;
+	// tests pin it so a run that straddles midnight (or a host in another
+	// timezone) keys the same day everywhere.
+	now func() time.Time
 }
 
 // New builds an App from configuration, opening the state database and HTTP
@@ -258,7 +263,7 @@ func NewWithDeps(cfg *config.Config, logger *slog.Logger, dryRun bool, src Fetch
 	if logger == nil {
 		logger = slog.Default()
 	}
-	a := &App{cfg: cfg, log: logger, src: src, state: st, bot: bot, dryRun: dryRun}
+	a := &App{cfg: cfg, log: logger, src: src, state: st, bot: bot, dryRun: dryRun, now: time.Now}
 	if closer, ok := st.(interface{ Close() error }); ok {
 		a.closer = closer.Close
 	}
@@ -287,6 +292,11 @@ func (a *App) SetPTSites(sites []*ptsite.Site) {
 		sites, state, a.log, firstRun,
 		a.cfg.PT.Retries+1, a.cfg.PT.Concurrency, a.dryRun,
 	)
+	// The runner formats its own day key; pin it to checkin.timezone so the
+	// terminal flag is written and read under the same date on any host
+	// timezone.
+	loc := a.checkinLoc()
+	a.ptRunner.SetNow(func() time.Time { return a.now().In(loc) })
 }
 
 // buildCheckinSites turns credentials in the configuration into sites. A site
@@ -793,8 +803,7 @@ func (a *App) runCheckins(ctx context.Context, force bool) error {
 	if a.ptRunner != nil {
 		ptResults = a.ptRunner.RunDue(ctx)
 		if force {
-			day := time.Now().In(a.checkinLoc()).Format("2006-01-02")
-			ptResults = mergeCheckinResults(ptResults, a.ptRunner.TerminalResults(day))
+			ptResults = mergeCheckinResults(ptResults, a.ptRunner.TerminalResults(a.checkinDay()))
 		}
 	}
 
@@ -997,7 +1006,7 @@ func (a *App) sendCheckinCard(ctx context.Context, group string, entries []feish
 		if err = a.bot.CheckinGroup(ctx, group, entries); err == nil {
 			a.clearPendingCheckinCard(group)
 			if markDone {
-				if rerr := a.state.SetCheckin(time.Now()); rerr != nil {
+				if rerr := a.state.SetCheckin(a.now()); rerr != nil {
 					a.log.Warn("could not record check-in time", "err", rerr)
 				}
 			}
@@ -1170,7 +1179,13 @@ func (a *App) legacyCheckinDoneToday() bool {
 		a.log.Warn("could not read last check-in time", "err", err)
 		return false
 	}
-	return !last.IsZero() && checkin.SameLocalDay(last, time.Now(), a.checkinLoc())
+	return !last.IsZero() && checkin.SameLocalDay(last, a.now(), a.checkinLoc())
+}
+
+// checkinDay is the day key for daily check-ins: it uses checkin.timezone, not
+// the host's timezone, so the same date is written and read everywhere.
+func (a *App) checkinDay() string {
+	return a.now().In(a.checkinLoc()).Format("2006-01-02")
 }
 
 func (a *App) checkedInToday() bool {
@@ -1186,7 +1201,7 @@ func (a *App) checkedInToday() bool {
 	if a.ptRunner == nil {
 		return true
 	}
-	return a.ptRunner.AllTerminal(time.Now().In(a.checkinLoc()).Format("2006-01-02"))
+	return a.ptRunner.AllTerminal(a.checkinDay())
 }
 
 // checkinLoop sleeps until the configured wall-clock time and then signs in.

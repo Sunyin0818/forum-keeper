@@ -84,7 +84,8 @@ func NewRunner(sites []*Site, state State, log *slog.Logger, firstRun string, ma
 	}
 }
 
-// SetNow is used by tests.
+// SetNow pins the runner's clock. Tests use it to fix the day; App uses it to
+// key the day in checkin.timezone instead of the host's timezone.
 func (r *Runner) SetNow(now func() time.Time) { r.now = now }
 
 // Sites returns the configured sites.
