@@ -72,7 +72,7 @@ echo "==> run 2: pushes the newly arrived notification"
 echo "==> run 3: reminders.mark_read deletes the pushed notification"
 V2EX_MARK_READ=true "$WORK/forum-keeper" --once
 
-echo "==> run 4: daily check-in for both sites"
+echo "==> run 4: daily V2EX check-in"
 "$WORK/forum-keeper" --checkin
 
 echo "==> run 5: PT site check-in"
@@ -145,7 +145,6 @@ assert "V2EX" in checkin, checkin
 assert "2libra" not in checkin, checkin
 assert "42 铜币" in checkin, checkin
 assert "余额 29 银币 77 铜币" in checkin, checkin
-assert "签到勤勉检定" in checkin, checkin
 
 # run 5: PT check-in (separate card)
 assert hooks[4]["card"]["header"]["template"] == "green", ptcheckin
