@@ -95,6 +95,37 @@ func TestSignInAlreadySignedInPayload(t *testing.T) {
 	}
 }
 
+func TestSignInKeepsCheckData(t *testing.T) {
+	c := signClient(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"c":0,"m":"请求成功","d":{"ok":true,"alreadySigned":false,"checkData":"签到勤勉检定 +1。","streak":2,"coins":73,"balance":147007},"t":1}`)
+	})
+
+	res, err := c.SignIn(context.Background())
+	if err != nil {
+		t.Fatalf("SignIn: %v", err)
+	}
+	if got, want := string(res.Check), `"签到勤勉检定 +1。"`; got != want {
+		t.Errorf("Check = %s, want %s", got, want)
+	}
+	if res.Already || res.Coins != 73 || res.Streak != 2 {
+		t.Errorf("result = %+v, want a fresh sign of +73 over 2 days", res)
+	}
+}
+
+func TestSignInDropsNullCheckData(t *testing.T) {
+	c := signClient(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"c":0,"m":"请求成功","d":{"ok":true,"alreadySigned":true,"checkData":null,"streak":1,"coins":0,"balance":146965},"t":1}`)
+	})
+
+	res, err := c.SignIn(context.Background())
+	if err != nil {
+		t.Fatalf("SignIn: %v", err)
+	}
+	if res.Check != nil {
+		t.Errorf("Check = %s, want nil for a null checkData", res.Check)
+	}
+}
+
 func TestSignInToleratesUnknownPayload(t *testing.T) {
 	c := signClient(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"c":0,"m":"请求成功","d":{"already_signed":true},"t":1}`)

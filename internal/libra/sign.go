@@ -2,6 +2,7 @@ package libra
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 )
@@ -19,6 +20,10 @@ type SignResult struct {
 	Coins   int
 	Streak  int
 	Balance int
+	// Check is the playful "签到勤勉检定" result of a fresh sign-in
+	// (d.checkData). The API does not fix its shape — it is null on a repeat
+	// call — so it is kept raw and flattened by the card renderer.
+	Check json.RawMessage
 }
 
 // SignIn claims today's check-in with the OAuth token (scope write:economy).
@@ -28,10 +33,11 @@ type SignResult struct {
 // server uses).
 func (c *Client) SignIn(ctx context.Context) (SignResult, error) {
 	var out struct {
-		Already bool `json:"alreadySigned"`
-		Coins   int  `json:"coins"`
-		Streak  int  `json:"streak"`
-		Balance int  `json:"balance"`
+		Already   bool            `json:"alreadySigned"`
+		Coins     int             `json:"coins"`
+		Streak    int             `json:"streak"`
+		Balance   int             `json:"balance"`
+		CheckData json.RawMessage `json:"checkData"`
 	}
 	// The endpoint takes no request body; an empty JSON object would be a
 	// different request than the documented one.
@@ -40,7 +46,11 @@ func (c *Client) SignIn(ctx context.Context) (SignResult, error) {
 	var apiErr *APIError
 	switch {
 	case err == nil:
-		return SignResult{Already: out.Already, Coins: out.Coins, Streak: out.Streak, Balance: out.Balance}, nil
+		check := out.CheckData
+		if string(check) == "null" {
+			check = nil
+		}
+		return SignResult{Already: out.Already, Coins: out.Coins, Streak: out.Streak, Balance: out.Balance, Check: check}, nil
 	case errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict:
 		return SignResult{Already: true}, nil
 	default:
