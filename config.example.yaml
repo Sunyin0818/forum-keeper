@@ -40,8 +40,9 @@ libra:
   # redirect_uri: 'http://127.0.0.1:8973/callback'
   # 令牌文件，默认与 state.db 同目录的 libra_token.json。
   # token_file: '/data/libra_token.json'
-  # 授权 scope。提醒只需要这两个；不要为提醒申请 write:economy。
-  # scopes: 'profile read:me'
+  # 授权 scope。默认如下：profile/read:me 供提醒，read:economy/write:economy 供签到，
+  # 两者少一个就会在对应功能上报 403 insufficient_scope。
+  # scopes: 'profile read:me read:economy write:economy'
   # 推送成功后把本次通知标记为已读（默认 false，保留站内未读角标）。
   # mark_read: false
   # 关注流雷达：关注的人发帖 / 评论时推送。默认关闭，需要手动开启。
