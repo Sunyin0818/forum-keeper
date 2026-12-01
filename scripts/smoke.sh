@@ -48,7 +48,8 @@ v2ex:
   api_base_url: "$BASE/api/v2"
   web_base_url: "$BASE"
 libra:
-  cookie: 'access_token=smoke'
+  # 签到与提醒都走 OAuth v1；这个离线冒烟环境没有令牌，因此 2libra 不参与
+  # 签到卡片。2libra 的签到路径由 internal/libra 与 internal/app 的单测覆盖。
   base_url: "$BASE"
 reminders:
   first_run: skip
@@ -136,15 +137,15 @@ assert "https://www.v2ex.com/t/555" in first, first
 assert "dave" in second, second
 assert deleted == [4], "expected [4] deleted, got %s" % deleted
 
-# run 4: daily check-in card for V2EX + 2libra
+# run 4: daily check-in card for V2EX (2libra needs an OAuth token; see config)
 assert hooks[3]["msg_type"] == "interactive", checkin
 assert hooks[3]["card"]["header"]["template"] == "green", checkin
 assert "论坛签到" in checkin, checkin
-assert "V2EX" in checkin and "2libra" in checkin, checkin
+assert "V2EX" in checkin, checkin
+assert "2libra" not in checkin, checkin
 assert "42 铜币" in checkin, checkin
 assert "余额 29 银币 77 铜币" in checkin, checkin
 assert "签到勤勉检定" in checkin, checkin
-assert "110 金币" in checkin, checkin
 
 # run 5: PT check-in (separate card)
 assert hooks[4]["card"]["header"]["template"] == "green", ptcheckin

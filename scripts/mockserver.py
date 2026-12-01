@@ -173,11 +173,6 @@ class Handler(BaseHTTPRequestHandler):
             )
         if path == "/api/v2/member":
             return self._json({"result": {"id": 1, "username": "tester"}})
-        # 2libra coin ledger behind https://2libra.com/coins (check-in reward).
-        if path == "/api/coins/today-transaction":
-            return self._json(
-                {"c": 0, "m": "请求成功", "d": [{"amount": 110, "reason": "checkin"}]}
-            )
         if path == "/api/v2/notifications":
             STATE["polls"] += 1
             items = current_notifications(STATE["polls"])
@@ -198,11 +193,6 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/attendance.php":
             STATE["pt_claimed"] = True
             return self._html("<html><body>签到成功，获得 20 魔力值</body></html>")
-        # 2libra check-in.
-        if self.path == "/api/sign":
-            return self._json(
-                {"c": 201, "m": "签到成功", "d": "<p>签到勤勉检定 +1。</p>"}, 201
-            )
         return self._json({"message": "not found"}, 404)
 
     def do_DELETE(self):
