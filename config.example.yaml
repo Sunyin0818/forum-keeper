@@ -31,10 +31,7 @@ v2ex:
   # web_base_url: 'https://www.v2ex.com'
 
 libra:
-  # 2libra 签到（旧接口）：取 access_token= 后面的值，或直接填裸 token。
-  # 只保留 access_token（Cloudflare 拦截时再加上 cf_clearance）。
-  cookie: ''
-  # 2libra 提醒（官方 v1 + OAuth）。在 2libra「设置 → OAuth 应用」申请：
+  # 2libra 签到与提醒都用 OAuth（开放 API v1）。在 2libra「设置 → OAuth 应用」申请：
   # 有服务端选「机密客户端」并填 client_secret；CLI / 桌面选「公开客户端」，
   # client_secret 留空（换令牌只靠 PKCE）。client_id 与 redirect_uri 必填。
   # 填好后运行一次 `--libra-auth` 完成授权；令牌落到 token_file（0600）。

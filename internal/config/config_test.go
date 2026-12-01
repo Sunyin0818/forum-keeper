@@ -46,8 +46,8 @@ v2ex:
 	if loc, err := cfg.Location(); err != nil || loc == nil {
 		t.Errorf("Location: %v", err)
 	}
-	if cfg.V2EX.Cookie != "" || cfg.Libra.Cookie != "" {
-		t.Errorf("credentials should default to empty: %q %q", cfg.V2EX.Cookie, cfg.Libra.Cookie)
+	if cfg.V2EX.Cookie != "" {
+		t.Errorf("v2ex.cookie should default to empty: %q", cfg.V2EX.Cookie)
 	}
 	if cfg.V2EX.WebBaseURL != DefaultV2EXWebBaseURL || cfg.Libra.BaseURL != DefaultLibraBaseURL {
 		t.Errorf("unexpected base URLs: %q %q", cfg.V2EX.WebBaseURL, cfg.Libra.BaseURL)
@@ -68,8 +68,6 @@ feishu:
 v2ex:
   cookie: 'A2="2|1:0|48:ZjYx"; PB3_SESSION="2|1:0|40:djJleA=="'
   token: tok
-libra:
-  cookie: 'access_token=eyJhbGci'
 checkin:
   time: '23:45'
   on_start: false
@@ -107,9 +105,6 @@ server:
 	}
 	if cfg.V2EX.Cookie != `A2="2|1:0|48:ZjYx"; PB3_SESSION="2|1:0|40:djJleA=="` {
 		t.Errorf("v2ex.cookie = %q", cfg.V2EX.Cookie)
-	}
-	if cfg.Libra.Cookie != "access_token=eyJhbGci" {
-		t.Errorf("libra.cookie = %q", cfg.Libra.Cookie)
 	}
 	hour, minute, _ := cfg.CheckinClock()
 	if hour != 23 || minute != 45 {

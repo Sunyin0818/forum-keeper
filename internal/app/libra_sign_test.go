@@ -18,30 +18,25 @@ import (
 	"github.com/Sunyin0818/forum-keeper/internal/store"
 )
 
-// signSrv serves the v1 check-in with the given status/body and the legacy
-// cookie check-in with a successful payload, recording which paths were hit.
+// signSrv serves POST /api/v1/me/sign with the given status and body.
 func signSrv(t *testing.T, status int, body string) (*httptest.Server, *[]string) {
 	t.Helper()
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
-		switch r.URL.Path {
-		case "/api/v1/me/sign":
-			w.WriteHeader(status)
-			io.WriteString(w, body)
-		case "/api/sign":
-			io.WriteString(w, `{"c":200,"m":"请求成功","d":{"ok":true,"alreadySigned":false,"coins":110,"streak":345,"balance":147115},"t":1}`)
-		default:
+		if r.URL.Path != "/api/v1/me/sign" {
 			w.WriteHeader(http.StatusNotFound)
+			return
 		}
+		w.WriteHeader(status)
+		io.WriteString(w, body)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &paths
 }
 
-// newLibraSignApp wires an App with the v1 sign endpoint pointing at srvURL and
-// the given cookie (empty disables the fallback signer).
-func newLibraSignApp(t *testing.T, srvURL, cookie string) *App {
+// newLibraSignApp wires an App against srvURL with an OAuth token on disk.
+func newLibraSignApp(t *testing.T, srvURL string) *App {
 	t.Helper()
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "libra_token.json")
@@ -64,7 +59,6 @@ func newLibraSignApp(t *testing.T, srvURL, cookie string) *App {
 	cfg.Libra.ClientSecret = "secret"
 	cfg.Libra.RedirectURI = "http://127.0.0.1:8973/callback"
 	cfg.Libra.TokenFile = tokenFile
-	cfg.Libra.Cookie = cookie
 
 	st, err := store.Open(filepath.Join(dir, "state.db"))
 	if err != nil {
@@ -102,7 +96,7 @@ func libraSite(t *testing.T, a *App) checkin.Site {
 
 func TestLibraCheckinUsesOAuthSite(t *testing.T) {
 	srv, paths := signSrv(t, http.StatusOK, `{"c":0,"m":"请求成功","d":{"coins":200,"streak":345,"balance":147115},"t":1}`)
-	a := newLibraSignApp(t, srv.URL, "")
+	a := newLibraSignApp(t, srv.URL)
 
 	res := libraSite(t, a).SignIn(context.Background())
 	if res.Status != checkin.StatusSuccess {
@@ -116,47 +110,44 @@ func TestLibraCheckinUsesOAuthSite(t *testing.T) {
 	}
 }
 
-func TestLibraCheckinFallsBackToCookieWithoutScope(t *testing.T) {
-	srv, paths := signSrv(t, http.StatusForbidden, `{"c":403,"code":"insufficient_scope","required_scope":["write:economy"],"m":"缺少权限范围：write:economy","d":null,"t":1}`)
-	a := newLibraSignApp(t, srv.URL, "access_token=stale")
+func TestLibraCheckinWithoutTokenAddsNoSite(t *testing.T) {
+	dir := t.TempDir()
+	cfg := baseConfig()
+	cfg.Libra.BaseURL = "https://2libra.invalid"
+	cfg.Libra.ClientID = "cid"
+	cfg.Libra.RedirectURI = "http://127.0.0.1:8973/callback"
+	cfg.Libra.TokenFile = filepath.Join(dir, "libra_token.json") // never written
 
-	res := libraSite(t, a).SignIn(context.Background())
-	if res.Status != checkin.StatusSuccess {
-		t.Fatalf("status = %v (%s), want cookie fallback success", res.Status, res.Detail)
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
 	}
-	if !strings.Contains(res.Detail, "+110 金币") {
-		t.Errorf("detail = %q, want the cookie signer's reward", res.Detail)
-	}
-	if len(*paths) != 2 || (*paths)[0] != "/api/v1/me/sign" || (*paths)[1] != "/api/sign" {
-		t.Errorf("paths = %v, want v1 then cookie", *paths)
-	}
-}
+	t.Cleanup(func() { st.Close() })
 
-func TestLibraCheckinWithoutScopeAndCookieFails(t *testing.T) {
-	srv, _ := signSrv(t, http.StatusForbidden, `{"c":403,"code":"insufficient_scope","required_scope":["write:economy"],"m":"缺少权限范围：write:economy","d":null,"t":1}`)
-	a := newLibraSignApp(t, srv.URL, "")
-
-	res := libraSite(t, a).SignIn(context.Background())
-	if res.Status != checkin.StatusFailed {
-		t.Fatalf("status = %v (%s), want failed", res.Status, res.Detail)
+	a := NewWithDeps(cfg, nopLogger(), false, nil, st, nil)
+	lc, err := libra.New(libra.Config{
+		BaseURL:     cfg.Libra.BaseURL,
+		ClientID:    "cid",
+		RedirectURI: cfg.Libra.RedirectURI,
+		TokenFile:   cfg.Libra.TokenFile,
+		Scopes:      config.DefaultLibraScopes,
+		Timeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("libra.New: %v", err)
 	}
-	if !strings.Contains(res.Detail, "write:economy") {
-		t.Errorf("detail = %q, want the missing scope named", res.Detail)
-	}
-}
+	a.SetLibraClient(lc)
 
-func TestLibraCheckinReportsMissingScopeWhenCookieAlsoFails(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/me/sign" {
-			w.WriteHeader(http.StatusForbidden)
-			io.WriteString(w, `{"c":403,"code":"insufficient_scope","required_scope":["write:economy"],"m":"缺少权限范围：write:economy","d":null,"t":1}`)
-			return
+	for _, site := range a.sites {
+		if site.Name() == "2libra" {
+			t.Fatal("2libra site attached without a token; the cookie path is gone")
 		}
-		w.WriteHeader(http.StatusUnauthorized)
-		io.WriteString(w, `{"c":401,"m":"Unauthorized","d":null,"t":1}`)
-	}))
-	t.Cleanup(srv.Close)
-	a := newLibraSignApp(t, srv.URL, "access_token=stale")
+	}
+}
+
+func TestLibraCheckinWithoutScopeFails(t *testing.T) {
+	srv, _ := signSrv(t, http.StatusForbidden, `{"c":403,"code":"insufficient_scope","required_scope":["write:economy"],"m":"缺少权限范围：write:economy","d":null,"t":1}`)
+	a := newLibraSignApp(t, srv.URL)
 
 	res := libraSite(t, a).SignIn(context.Background())
 	if res.Status != checkin.StatusFailed {
@@ -168,11 +159,14 @@ func TestLibraCheckinReportsMissingScopeWhenCookieAlsoFails(t *testing.T) {
 }
 
 func TestLibraCheckinAlreadySigned(t *testing.T) {
-	srv, _ := signSrv(t, http.StatusConflict, `{"c":409,"code":"conflict","m":"今日已签到","d":null,"t":1}`)
-	a := newLibraSignApp(t, srv.URL, "")
+	srv, _ := signSrv(t, http.StatusOK, `{"c":0,"m":"请求成功","d":{"ok":true,"alreadySigned":true,"streak":1,"coins":0,"balance":146965},"t":1}`)
+	a := newLibraSignApp(t, srv.URL)
 
 	res := libraSite(t, a).SignIn(context.Background())
 	if res.Status != checkin.StatusAlready {
 		t.Fatalf("status = %v (%s), want already", res.Status, res.Detail)
+	}
+	if !strings.Contains(res.Detail, "连续 1 天") {
+		t.Errorf("detail = %q, want the streak", res.Detail)
 	}
 }
