@@ -158,6 +158,30 @@ func TestLibraCheckinWithoutScopeFails(t *testing.T) {
 	}
 }
 
+func TestLibraCheckinRendersCheckData(t *testing.T) {
+	srv, _ := signSrv(t, http.StatusOK, `{"c":0,"m":"请求成功","d":{"ok":true,"alreadySigned":false,"checkData":"<p>签到勤勉检定</p><p>+1。</p>","streak":2,"coins":73,"balance":147007},"t":1}`)
+	a := newLibraSignApp(t, srv.URL)
+
+	res := libraSite(t, a).SignIn(context.Background())
+	if res.Status != checkin.StatusSuccess {
+		t.Fatalf("status = %v (%s), want success", res.Status, res.Detail)
+	}
+	want := "签到成功（签到勤勉检定+1。，+73 金币，连续 2 天，余额 147007）"
+	if res.Detail != want {
+		t.Errorf("detail = %q, want %q", res.Detail, want)
+	}
+}
+
+func TestLibraCheckinRendersCheckDataObject(t *testing.T) {
+	srv, _ := signSrv(t, http.StatusOK, `{"c":0,"m":"请求成功","d":{"ok":true,"alreadySigned":false,"checkData":{"text":"签到勤勉检定 +1。","roll":12},"streak":2,"coins":73,"balance":147007},"t":1}`)
+	a := newLibraSignApp(t, srv.URL)
+
+	res := libraSite(t, a).SignIn(context.Background())
+	if !strings.Contains(res.Detail, "签到勤勉检定 +1。") {
+		t.Errorf("detail = %q, want the object's text field", res.Detail)
+	}
+}
+
 func TestLibraCheckinAlreadySigned(t *testing.T) {
 	srv, _ := signSrv(t, http.StatusOK, `{"c":0,"m":"请求成功","d":{"ok":true,"alreadySigned":true,"streak":1,"coins":0,"balance":146965},"t":1}`)
 	a := newLibraSignApp(t, srv.URL)

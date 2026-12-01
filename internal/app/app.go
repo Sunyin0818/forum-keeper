@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -207,7 +208,7 @@ func (a *App) useLibraCheckinSite() {
 			return
 		}
 	}
-	a.sites = append(a.sites, &libraCheckinSite{client: a.libra})
+	a.sites = append(a.sites, &libraCheckinSite{client: a.libra, log: a.log})
 }
 
 // LibraConfigured reports whether OAuth credentials are present, regardless of
@@ -311,6 +312,7 @@ func (a *App) SetCheckinSites(sites []checkin.Site) {
 // without warning, while the OAuth token refreshes itself.
 type libraCheckinSite struct {
 	client *libra.Client
+	log    *slog.Logger
 }
 
 func (s *libraCheckinSite) Name() string { return "2libra" }
@@ -318,6 +320,11 @@ func (s *libraCheckinSite) Name() string { return "2libra" }
 func (s *libraCheckinSite) SignIn(ctx context.Context) checkin.Result {
 	res, err := s.client.SignIn(ctx)
 	now := time.Now()
+	if err == nil && !res.Already {
+		// The check-in result text is not documented; log the raw payload of a
+		// fresh sign so a shape change shows up in the daily log.
+		s.log.Info("2libra check-in payload", "checkData", string(res.Check))
+	}
 	switch {
 	case err == nil && res.Already:
 		return checkin.Result{Site: s.Name(), Status: checkin.StatusAlready, Detail: libraSignDetail("今日已签过", res), At: now}
@@ -334,10 +341,43 @@ func (s *libraCheckinSite) SignIn(ctx context.Context) checkin.Result {
 	}
 }
 
-// libraSignDetail renders "签到成功（+200 金币，连续 345 天，余额 147115）" and
-// degrades to the bare prefix when the endpoint sent no numbers.
+// libraCheckTags strips HTML from the check-in result text: the payload may
+// carry the same fragment the site renders, and the card is plain text.
+var libraCheckTags = regexp.MustCompile(`<[^>]*>`)
+
+// libraCheckText flattens d.checkData into one line. The field is null on a
+// repeat call and its shape is undocumented, so a string and a handful of
+// common object keys are accepted; anything else renders as nothing.
+func libraCheckText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	clean := func(s string) string { return strings.TrimSpace(libraCheckTags.ReplaceAllString(s, "")) }
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return clean(text)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return ""
+	}
+	for _, key := range []string{"text", "desc", "label", "title", "message", "result"} {
+		if v, ok := fields[key].(string); ok {
+			if v = clean(v); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// libraSignDetail renders "签到成功（签到勤勉检定 +1。，+200 金币，连续 345 天，
+// 余额 147115）" and degrades to the bare prefix when the endpoint sent nothing.
 func libraSignDetail(prefix string, res libra.SignResult) string {
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 4)
+	if text := libraCheckText(res.Check); text != "" {
+		parts = append(parts, text)
+	}
 	if res.Coins > 0 {
 		parts = append(parts, fmt.Sprintf("+%d 金币", res.Coins))
 	}
