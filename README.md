@@ -81,7 +81,7 @@ docker compose up -d
 
 启动后飞书群收到一张「已启动」卡片。
 
-### 5. 授权 2libra 提醒（可选）
+### 5. 授权 2libra（签到 + 提醒，可选）
 
 填好 `libra.client_id` / `libra.redirect_uri`（机密客户端再填 `client_secret`）后，用**包含 `--libra-auth` 的镜像**运行一次：
 
@@ -98,7 +98,7 @@ docker run --rm -v forum-keeper_data:/data -v "$PWD/libra_token.json:/src:ro" al
   sh -c 'cp /src /data/libra_token.json && chown 10001:10001 /data/libra_token.json && chmod 600 /data/libra_token.json'
 ```
 
-令牌包含刷新令牌，按凭据管理；不要提交、不要打进镜像。授权失效（`401`）或 `read:me` 被收回（`403 insufficient_scope`）时，程序只推一张「已停止」卡片，重新执行 `--libra-auth` 后重启即可。
+令牌包含刷新令牌，按凭据管理；不要提交、不要打进镜像。授权失效（`401`）或 scope 被收回（`403 insufficient_scope`：提醒要 `read:me`，签到要 `write:economy`）时，对应功能只推一张卡片并停止，重新执行 `--libra-auth` 后重启即可。
 
 ## 配置
 
@@ -206,12 +206,14 @@ docker compose run --rm -it forum-keeper --libra-auth   # 需要 -it 才能粘�
 
 ## 升级
 
+镜像只从 `v*` tag 构建（CI：打 tag → `ghcr.io/sunyin0818/forum-keeper:<tag>`），`main` 上的提交不会自动出镜像。
+
 ```bash
 $EDITOR compose.yaml          # 修改 image 标签
 docker compose pull && docker compose up -d
 ```
 
-数据保存在 `data` 卷。
+数据保存在 `data` 卷。删掉配置键属于破坏性变更（`KnownFields(true)` 会直接报错），升级时先比对 `config.example.yaml`。
 
 ## 常见问题
 
