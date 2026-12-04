@@ -135,6 +135,29 @@ func TestTopicIDFromFullURL(t *testing.T) {
 	}
 }
 
+// A reply's payload is the other member's message, not a link. V2EX's own
+// sample notification quotes a ruby-china.org/topics/... URL there; reading
+// the topic id from the payload sent the reader to that unrelated topic.
+func TestTopicIDIgnoresLinksInsidePayload(t *testing.T) {
+	it := v2ex.Notification{
+		Text:            `<a href="/member/lidashuang"><strong>lidashuang</strong></a> 在 <a href="/t/1093077#reply5" class="topic-link">学习 Django 还有必要吗</a> 里回复了你`,
+		Payload:         "可以试试 rails https://ruby-china.org/topics/43935\r\nRuby 三年后，仍在热爱 Ruby",
+		PayloadRendered: `可以试试 rails <a href="https://ruby-china.org/topics/43935">https://ruby-china.org/topics/43935</a><br />Ruby 三年后，仍在热爱 Ruby`,
+	}
+	if got := TopicID(it); got != 1093077 {
+		t.Fatalf("TopicID = %d, want 1093077", got)
+	}
+
+	card := BuildCard([]v2ex.Notification{it}, nil)
+	div, ok := card.Elements[0].(*DivElement)
+	if !ok {
+		t.Fatalf("first element is %T, want *DivElement", card.Elements[0])
+	}
+	if div.Extra == nil || div.Extra.URL != "https://www.v2ex.com/t/1093077#reply5" {
+		t.Fatalf("unexpected button: %+v", div.Extra)
+	}
+}
+
 func TestBuildCardSingle(t *testing.T) {
 	items := []v2ex.Notification{{
 		ID:              1,
@@ -168,7 +191,7 @@ func TestBuildCardSingle(t *testing.T) {
 	if !strings.Contains(div.Text.Content, "关于 xxx 的讨论") {
 		t.Fatalf("topic title missing: %q", div.Text.Content)
 	}
-	if div.Extra == nil || div.Extra.URL != "https://www.v2ex.com/t/555" {
+	if div.Extra == nil || div.Extra.URL != "https://www.v2ex.com/t/555#reply28" {
 		t.Fatalf("unexpected button: %+v", div.Extra)
 	}
 }
