@@ -5,6 +5,7 @@ import (
 	"html"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -245,7 +246,7 @@ func notificationElement(it v2ex.Notification, titles map[int]string) *DivElemen
 	sb.WriteString(" ")
 	sb.WriteString(actionLabel(it))
 
-	topicID := TopicID(it)
+	topicID, anchor := topicLink(it)
 	if topicID > 0 {
 		// Prefer the title already embedded in the notification; fall back to
 		// the one fetched via the API.
@@ -265,11 +266,17 @@ func notificationElement(it v2ex.Notification, titles map[int]string) *DivElemen
 
 	el := &DivElement{Tag: "div", Text: plain(sb.String())}
 	if topicID > 0 {
+		url := fmt.Sprintf("https://www.v2ex.com/t/%d", topicID)
+		if anchor != "" {
+			// Same fragment V2EX puts in its own reminder links: without it a
+			// reply on a later page opens the topic at page 1.
+			url += "#" + anchor
+		}
 		el.Extra = &Button{
 			Tag:  "button",
 			Text: plain("查看"),
 			Type: "default",
-			URL:  fmt.Sprintf("https://www.v2ex.com/t/%d", topicID),
+			URL:  url,
 		}
 	}
 	return el
@@ -440,9 +447,11 @@ func cleanCheckinDetail(s string) string {
 // --- helpers ---------------------------------------------------------------
 
 var (
-	tagRe   = regexp.MustCompile(`(?s)<[^>]*>`)
-	topicRe = regexp.MustCompile(`/(?:t|topic|topics)/(\d+)`)
-	linkRe  = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
+	tagRe    = regexp.MustCompile(`(?s)<[^>]*>`)
+	topicRe  = regexp.MustCompile(`/(?:t|topic|topics)/(\d+)`)
+	linkRe   = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
+	hrefRe   = regexp.MustCompile(`(?i)href\s*=\s*["']([^"']*)["']`)
+	anchorRe = regexp.MustCompile(`#(reply\d+)`)
 )
 
 // TopicTitleFromText extracts the topic title from a notification's `text`
@@ -462,17 +471,55 @@ func TopicTitleFromText(text string) string {
 	return ""
 }
 
-// TopicID extracts the topic ID referenced by a notification, or 0.
-func TopicID(it v2ex.Notification) int {
-	for _, s := range []string{it.Payload, it.PayloadRendered, it.Text} {
-		if m := topicRe.FindStringSubmatch(s); m != nil {
-			var id int
-			if _, err := fmt.Sscanf(m[1], "%d", &id); err == nil && id > 0 {
-				return id
+// topicLinkFrom parses the first topic URL in s, keeping the `#replyN` anchor
+// that points at the reply which triggered the reminder.
+func topicLinkFrom(s string) (id int, anchor string) {
+	loc := topicRe.FindStringSubmatchIndex(s)
+	if loc == nil {
+		return 0, ""
+	}
+	id, err := strconv.Atoi(s[loc[2]:loc[3]])
+	if err != nil || id <= 0 {
+		return 0, ""
+	}
+	if f := anchorRe.FindStringSubmatch(s[loc[1]:]); f != nil {
+		anchor = f[1]
+	}
+	return id, anchor
+}
+
+// topicLink resolves the topic (and reply anchor) a notification points at.
+//
+// `text` is the authoritative source: V2EX generates it, e.g.
+// `<a href="/t/555#reply28" class="topic-link">标题</a> 里回复了你`. `payload`
+// and `payload_rendered` are the other member's message, so they can link
+// anywhere; a reply that quotes `https://example.com/topics/9` must not
+// redirect the reader to that unrelated topic. They are only trusted when the
+// payload is itself a bare link, which is how mention reminders are shaped.
+func topicLink(it v2ex.Notification) (id int, anchor string) {
+	for _, m := range linkRe.FindAllStringSubmatch(it.Text, -1) {
+		if !strings.Contains(m[1], "topic-link") {
+			continue
+		}
+		if h := hrefRe.FindStringSubmatch(m[1]); h != nil {
+			if id, anchor := topicLinkFrom(h[1]); id > 0 {
+				return id, anchor
 			}
 		}
 	}
-	return 0
+	if id, anchor := topicLinkFrom(it.Text); id > 0 {
+		return id, anchor
+	}
+	if p := strings.TrimSpace(it.Payload); looksLikeLink(p) {
+		return topicLinkFrom(p)
+	}
+	return 0, ""
+}
+
+// TopicID extracts the topic ID referenced by a notification, or 0.
+func TopicID(it v2ex.Notification) int {
+	id, _ := topicLink(it)
+	return id
 }
 
 // Snippet returns a plain-text excerpt of the notification body.
