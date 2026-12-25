@@ -380,7 +380,7 @@ func (s *V2EXSite) signInOnce(ctx context.Context) claimOutcome {
 	hint := claimPageDetail(pages...)
 	slog.Default().Warn("v2ex: claim not confirmed",
 		"redeem_status", redeemStatus,
-		"final_url", redeemURLFinal,
+		"final_url", redactURLQuery(redeemURLFinal),
 		"page", hint,
 		"excerpt", textExcerpt(redeem, 240),
 	)
@@ -685,6 +685,18 @@ func joinDetail(a, b string) string {
 	default:
 		return a + "，" + b
 	}
+}
+
+// redactURLQuery drops query and fragment so a one-time claim token is never
+// written to logs.
+func redactURLQuery(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "<redacted>"
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 func isLoginRedirect(rawURL string) bool {

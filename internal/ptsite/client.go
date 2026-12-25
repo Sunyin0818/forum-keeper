@@ -81,6 +81,9 @@ func NewSite(cfg SiteConfig, log *slog.Logger, dryRun bool) (*Site, error) {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
 			}
+			if !sameSite(req.URL, cfg.base) {
+				return fmt.Errorf("refusing redirect to a different host: %q", req.URL.Host)
+			}
 			return nil
 		},
 	}
@@ -234,13 +237,20 @@ func (s *Site) resolve(ref string) (*url.URL, bool) {
 	if !u.IsAbs() {
 		u = s.base.ResolveReference(u)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, false
-	}
-	if !sameHost(u.Hostname(), s.base.Hostname()) {
+	if !sameSite(u, s.base) {
 		return nil, false
 	}
 	return u, true
+}
+
+func sameSite(u, base *url.URL) bool {
+	if u == nil || base == nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return sameHost(u.Hostname(), base.Hostname()) && u.Port() == base.Port()
 }
 
 func sameHost(a, b string) bool {

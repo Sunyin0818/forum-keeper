@@ -8,3 +8,11 @@ state.db
 forum-keeper
 bin/
 config.yaml
+config.yaml.*
+libra_token.json
+v2ex_cookie
+*.db
+*.bak
+*.bak.*
+.env
+.env.*

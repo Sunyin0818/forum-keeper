@@ -464,6 +464,22 @@ func TestPresetsLoad(t *testing.T) {
 	}
 }
 
+func TestSiteRefusesCrossHostRedirect(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("cross-host redirect target was reached")
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/leak", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	site := newTestSite(t, srv, nil)
+	if _, err := site.get(context.Background(), "/"); err == nil || !strings.Contains(err.Error(), "different host") {
+		t.Fatalf("err = %v, want cross-host redirect refusal", err)
+	}
+}
+
 func TestPresetBTSchool(t *testing.T) {
 	t.Run("config", func(t *testing.T) {
 		site, err := NewSite(SiteConfig{URL: "https://pt.btschool.club", Cookie: "session=x"}, testLogger(), false)
