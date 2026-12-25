@@ -119,13 +119,14 @@ docker run --rm -v forum-keeper_data:/data -v "$PWD/libra_token.json:/src:ro" al
 | `libra.client_secret` | 仅机密客户端（有服务端）需要；公开客户端（CLI / 桌面）留空，换令牌只靠 PKCE |
 | `libra.token_file` | OAuth 令牌落盘位置，默认与 `state.db` 同目录的 `libra_token.json`（0600） |
 | `libra.scopes` | 授权 scope，默认 `profile read:me read:economy write:economy`；后两项是签到必需，缺它们时签到报 `403 insufficient_scope` |
+| `libra.reminders` | 2libra 通知提醒开关，默认 `true`；设为 `false` 关闭 SSE 与兜底轮询，OAuth 令牌仍用于每日签到 |
 | `libra.mark_read` | 推送成功后把本次通知标记为已读，默认 `false`（保留站内未读角标） |
 | `libra.follows.enabled` | 关注流雷达开关，默认 `false`。需要 `read:me`，现有令牌即可 |
 | `libra.follows.interval` | 关注流未读数检查间隔，默认 `10m`，最小 `1m` |
 | `libra.follows.first_run` | 首次运行：`skip` 只记录，`push` 全部推送 |
 | `libra.filter_types` | 2libra 推送类型，留空 = 全部；可选 `reply,reply_mention,mention,reaction,system,pandora,level_up,get_reward,favorite,content_check,badge_unlocked,follow,comment_pin` |
 
-V2EX 提醒使用 API Token，签到使用网页 Cookie，两者独立配置。2libra 提醒与签到都用 OAuth 令牌：在 2libra「设置 → OAuth 应用」申请应用（有服务端选机密客户端并填 `client_secret`，CLI / 桌面选公开客户端留空），填好 `client_id` / `redirect_uri` 后运行一次 `--libra-auth`，服务启动时读取令牌并自动刷新（刷新令牌轮换、绝对有效期 90 天，到期需重新授权）。通知走 SSE 长连接；断线按 5s → 60s 指数退避重连，连接建立后补拉一次列表，避免漏掉断线期间的通知。签到打 `POST /api/v1/me/sign`，需要 `write:economy`；授权里没有金币权限时签到只会报错并提示重新授权，不会退回站点 cookie。
+V2EX 提醒使用 API Token，签到使用网页 Cookie，两者独立配置。2libra 提醒与签到都用 OAuth 令牌：在 2libra「设置 → OAuth 应用」申请应用（有服务端选机密客户端并填 `client_secret`，CLI / 桌面选公开客户端留空），填好 `client_id` / `redirect_uri` 后运行一次 `--libra-auth`，服务启动时读取令牌并自动刷新（刷新令牌轮换、绝对有效期 90 天，到期需重新授权）。通知走 SSE 长连接；断线按 5s → 60s 指数退避重连，连接建立后补拉一次列表，避免漏掉断线期间的通知。SSE 事件并不总是及时（批量生成的提醒可能晚几分钟才推），所以同一 `reminders.interval` 还会兜底轮询通知列表，卡片延迟上限就是这个间隔。签到打 `POST /api/v1/me/sign`，需要 `write:economy`；授权里没有金币权限时签到只会报错并提示重新授权，不会退回站点 cookie。
 
 关注流雷达默认关闭。开启后按 `libra.follows.interval` 先调一次 `/v1/me/follows/unread-count`，只有未读数大于 0 才拉 `/v1/me/follows/timeline`；按活动 id 去重，卡片发送成功后才推进读取游标。第一次运行默认只记录现有动态，不补推历史。启动卡片会显示 2libra 通知未读数。
 
@@ -141,8 +142,8 @@ V2EX 提醒使用 API Token，签到使用网页 Cookie，两者独立配置。2
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `reminders.interval` | `60s` | V2EX 轮询间隔，最小 `5s`；2libra 用 SSE，重连退避固定为 5s → 60s |
-| `reminders.max_pages` | `3` | 每轮最多翻几页（V2EX 每页 20 条，2libra 每页 50 条，用于 SSE 事件或重连后的补拉） |
+| `reminders.interval` | `60s` | V2EX 轮询间隔，最小 `5s`；2libra 以 SSE 为主、同一间隔兜底轮询，重连退避固定为 5s → 60s |
+| `reminders.max_pages` | `3` | 每轮最多翻几页（V2EX 每页 20 条，2libra 每页 50 条，用于 SSE 事件、重连补拉与兜底轮询） |
 | `reminders.first_run` | `skip` | 首次运行：`skip` 只记录，`push` 全部推送 |
 | `reminders.mark_read` | `false` | 推送后删除 V2EX 对应提醒 |
 | `reminders.filter_types` | 空 | 推送类型：`reply,mention,thanks,other` |

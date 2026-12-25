@@ -363,6 +363,28 @@ libra:
 	}
 }
 
+func TestLibraRemindersConfig(t *testing.T) {
+	def := Default()
+	if !def.Libra.Reminders {
+		t.Fatal("libra.reminders should default to true")
+	}
+	path := writeConfig(t, `
+feishu:
+  webhook: 'https://example.invalid/hook'
+libra:
+  client_id: cid
+  redirect_uri: 'http://127.0.0.1:8973/callback'
+  reminders: false
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Libra.Reminders {
+		t.Fatalf("libra.reminders = true, want false")
+	}
+}
+
 func TestLibraFollowsConfig(t *testing.T) {
 	path := writeConfig(t, `
 feishu:

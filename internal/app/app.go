@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -129,6 +130,10 @@ type App struct {
 	libraStopped        atomic.Bool
 	libraFailures       atomic.Int32
 	libraFollowFailures atomic.Int32
+	// libraPollMu serialises list fetches: the SSE callback and the fallback
+	// poller must never diff the same page of notifications at the same time,
+	// or both would see the same ids as new and push twice.
+	libraPollMu sync.Mutex
 
 	// now is the wall clock used for day keys. It is time.Now in production;
 	// tests pin it so a run that straddles midnight (or a host in another
@@ -222,7 +227,7 @@ func (a *App) LibraConfigured() bool { return a.cfg.Libra.ClientID != "" }
 
 // LibraRemindersEnabled reports whether the 2libra reminder loop can run.
 func (a *App) LibraRemindersEnabled() bool {
-	return a.libra != nil && a.libra.Authorized()
+	return a.cfg.Libra.Reminders && a.libra != nil && a.libra.Authorized()
 }
 
 // LibraFollowsEnabled reports whether the follow-feed radar should run.
@@ -538,6 +543,8 @@ func (a *App) CheckConfig() error {
 		if a.LibraFollowsEnabled() {
 			a.log.Info("2libra follow feed", "status", "enabled", "interval", a.cfg.Libra.Follows.Interval.String())
 		}
+	case !a.cfg.Libra.Reminders:
+		a.log.Info("2libra reminders", "status", "disabled (libra.reminders=false)")
 	case a.LibraConfigured():
 		a.log.Info("2libra reminders", "status", "configured, no token (run --libra-auth)")
 	default:
@@ -653,7 +660,7 @@ func (a *App) startupLines(unread int) []string {
 			line += " · 关注流开"
 		}
 		lines = append(lines, line)
-	} else if a.LibraConfigured() {
+	} else if a.cfg.Libra.Reminders && a.LibraConfigured() {
 		lines = append(lines, "2libra 提醒: 未授权（运行 --libra-auth）")
 	}
 	if a.RemindersEnabled() {
@@ -749,10 +756,11 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	if a.LibraRemindersEnabled() {
 		go a.libraStreamLoop(ctx)
+		go a.libraFallbackLoop(ctx)
 		if a.LibraFollowsEnabled() {
 			go a.libraFollowsLoop(ctx)
 		}
-	} else if a.LibraConfigured() {
+	} else if a.cfg.Libra.Reminders && a.LibraConfigured() {
 		a.log.Warn("2libra OAuth is configured but no token is stored; run --libra-auth")
 	}
 
@@ -1557,7 +1565,7 @@ func (a *App) PollLibraOnce(ctx context.Context) (int, error) {
 	if err := a.bot.LibraNotify(ctx, fresh, a.libra.WebBase()); err != nil {
 		return 0, fmt.Errorf("push 2libra notifications: %w", err)
 	}
-	a.log.Info("pushed 2libra notifications", "count", len(fresh))
+	a.log.Info("pushed 2libra notifications", "count", len(fresh), "lag", newestLag(fresh).Round(time.Second))
 
 	if a.cfg.Libra.MarkRead {
 		ids := make([]string, 0, len(fresh))
@@ -1843,7 +1851,54 @@ func (a *App) libraStreamLoop(ctx context.Context) {
 	}
 }
 
+// libraFallbackLoop polls the notification list on the reminder interval even
+// while the SSE stream is connected. The stream is the fast path, but it is not
+// a delivery guarantee: 2libra has been observed emitting the
+// notification_update frame for a batch-generated (pandora) notification
+// minutes after created_at, which left the card that late. Polling caps that
+// lag at reminders.interval and also covers events lost while the stream is
+// being re-established.
+func (a *App) libraFallbackLoop(ctx context.Context) {
+	interval := a.cfg.Reminders.Interval
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if a.libraStopped.Load() {
+				return
+			}
+			_ = a.pollLibraAndLog(ctx)
+		}
+	}
+}
+
+// newestLag reports how long the newest pushed notification waited between
+// created_at and delivery. A large value points at the source (late SSE frame
+// or late list insert), not at the webhook.
+func newestLag(items []libra.Notification) time.Duration {
+	var lag time.Duration
+	now := time.Now()
+	for _, it := range items {
+		created := it.Created()
+		if created.IsZero() {
+			continue
+		}
+		if d := now.Sub(created); d > lag {
+			lag = d
+		}
+	}
+	return lag
+}
+
 func (a *App) pollLibraAndLog(ctx context.Context) error {
+	a.libraPollMu.Lock()
+	defer a.libraPollMu.Unlock()
 	if a.libra == nil || a.libraStopped.Load() {
 		return nil
 	}

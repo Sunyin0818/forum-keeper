@@ -109,6 +109,9 @@ type LibraConfig struct {
 	TokenFile string `yaml:"token_file"`
 	// Scopes is the space-separated scope list requested by --libra-auth.
 	Scopes string `yaml:"scopes"`
+	// Reminders enables the 2libra notification stream/polling. Off keeps the
+	// OAuth token for the daily check-in only.
+	Reminders bool `yaml:"reminders"`
 	// FilterTypes limits which notification types are pushed. Empty pushes
 	// every type.
 	FilterTypes []string `yaml:"filter_types"`
@@ -192,8 +195,9 @@ func Default() Config {
 			WebBaseURL: DefaultV2EXWebBaseURL,
 		},
 		Libra: LibraConfig{
-			BaseURL: DefaultLibraBaseURL,
-			Scopes:  DefaultLibraScopes,
+			BaseURL:   DefaultLibraBaseURL,
+			Scopes:    DefaultLibraScopes,
+			Reminders: true,
 			Follows: LibraFollowsConfig{
 				Interval: 10 * time.Minute,
 				FirstRun: FirstRunSkip,
@@ -282,6 +286,11 @@ func (c *Config) applyEnvOverrides() error {
 	}
 	if v := envStr("LIBRA_SCOPES", ""); v != "" {
 		c.Libra.Scopes = v
+	}
+	if v, err := envBool("LIBRA_REMINDERS", c.Libra.Reminders); err != nil {
+		return err
+	} else {
+		c.Libra.Reminders = v
 	}
 	if v, err := envBool("LIBRA_MARK_READ", c.Libra.MarkRead); err != nil {
 		return err

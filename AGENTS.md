@@ -68,6 +68,7 @@ HTTP 一律用 `httptest`，端到端用 `scripts/smoke.sh` + `scripts/mockserve
   `POST /api/v1/me/sign`（scope `write:economy`）。默认 scope 含
   `read:economy write:economy`；没有 OAuth 令牌就没有 2libra 签到，**不要**
   再加回站点 cookie 那条路（`/api/sign` 只认浏览器会话，过期无预警）。
+  `libra.reminders: false` 只关闭提醒（不连 SSE、不轮询），令牌仍用于签到。
 
 ### 签到与状态
 
@@ -108,10 +109,15 @@ HTTP 一律用 `httptest`，端到端用 `scripts/smoke.sh` + `scripts/mockserve
   （默认与 `state.db` 同目录的 `libra_token.json`，0600），进程内单飞刷新。
   访问令牌 1 小时、刷新令牌滑动 30 天、绝对上限 90 天，到期或 `401` /
   `403 insufficient_scope` 只推一张卡片并停止，与 V2EX 令牌失效的处理一致。
-- 2libra 通知**不要轮询列表**：用 `GET /v1/me/notifications/stream`（SSE，只认
+- 2libra 通知的**快路径是 SSE**：`GET /v1/me/notifications/stream`（只认
   `Authorization` 头），收到 `notification_update` 或重连后的 `ready` 再拉一次列表。
   断线按 5s → 60s 指数退避；服务端每 15 分钟主动断开是正常节奏。SSE 响应没有
   `{c,m,d,t}` 信封；`429` 按 `retry_after` 退避。
+- SSE **不是投递保证**：`pandora` 这类批量生成的提醒，2libra 可能在 `created_at`
+  之后 4–13 分钟才发 `notification_update`（线上日志实测），只靠事件会让卡片迟到。
+  因此按 `reminders.interval` 还要兜底轮询列表；两条路径共用 `libraPollMu`，否则
+  同一页通知会被判两次「新」而重复推送。推送日志带 `lag`（`created_at` 到发送的
+  间隔），滞后原因先看它，不要归咎于飞书 webhook。
 - 2libra 关注流雷达默认关闭（`libra.follows.enabled`）。开启后先查
   `/v1/me/follows/unread-count?last_read_at=`，只有未读数大于 0 才拉
   `/v1/me/follows/timeline`；条目按 `post:<id>` / `comment:<id>` 去重，卡片发送成功

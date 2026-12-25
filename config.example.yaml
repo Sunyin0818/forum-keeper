@@ -43,6 +43,9 @@ libra:
   # 授权 scope。默认如下：profile/read:me 供提醒，read:economy/write:economy 供签到，
   # 两者少一个就会在对应功能上报 403 insufficient_scope。
   # scopes: 'profile read:me read:economy write:economy'
+  # 2libra 通知提醒开关（SSE + 兜底轮询）。设为 false 只关闭提醒，
+  # OAuth 令牌继续用于每日签到。
+  # reminders: true
   # 推送成功后把本次通知标记为已读（默认 false，保留站内未读角标）。
   # mark_read: false
   # 关注流雷达：关注的人发帖 / 评论时推送。默认关闭，需要手动开启。
@@ -66,10 +69,11 @@ checkin:
   timezone: 'Asia/Shanghai'
 
 reminders:
-  # V2EX 提醒轮询间隔，最小 5s。2libra 用 SSE，重连退避固定 5s → 60s。
+  # V2EX 提醒轮询间隔，最小 5s。2libra 以 SSE 为主，同一间隔兜底轮询列表
+  # （SSE 事件可能迟到几分钟），重连退避固定 5s → 60s。
   interval: 60s
-  # 每轮最多翻几页（V2EX 每页 20 条，2libra 每页 50 条；2libra 只在 SSE
-  # 事件或重连补拉时翻页）。
+  # 每轮最多翻几页（V2EX 每页 20 条，2libra 每页 50 条；2libra 在 SSE
+  # 事件、重连补拉和兜底轮询时翻页）。
   max_pages: 3
   # 首次运行：skip 只记录不推送，push 全部推送。
   first_run: skip

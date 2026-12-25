@@ -177,6 +177,26 @@ func libraNotif(id, typ string) libra.Notification {
 	}
 }
 
+func TestLibraRemindersDisabledKeepsCheckin(t *testing.T) {
+	feed := &libraFeed{}
+	bot := &fakeNotifier{}
+	a, _ := newLibraTestApp(t, feed, bot, config.FirstRunSkip)
+	a.cfg.Libra.Reminders = false
+
+	if a.LibraRemindersEnabled() {
+		t.Fatal("LibraRemindersEnabled should be false with libra.reminders=false")
+	}
+	found := false
+	for _, s := range a.sites {
+		if _, ok := s.(*libraCheckinSite); ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("2libra check-in site should stay attached when reminders are disabled")
+	}
+}
+
 func TestPollLibraOnceFirstRunSkipThenPush(t *testing.T) {
 	feed := &libraFeed{}
 	feed.set(libraNotif("n1", "reply"), libraNotif("n2", "mention"))
@@ -267,6 +287,29 @@ func TestLibraStreamPushesOnUpdate(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("notification_update did not push the new notification")
+	}
+}
+
+func TestLibraFallbackPollPushesWithoutStreamEvent(t *testing.T) {
+	feed := &libraFeed{}
+	bot := &fakeNotifier{libraNotify: make(chan []libra.Notification, 1)}
+	a, _ := newLibraTestApp(t, feed, bot, config.FirstRunPush)
+	a.cfg.Reminders.Interval = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.libraFallbackLoop(ctx)
+
+	// The SSE stream is never started: only the periodic poll can find this.
+	feed.add(libraNotif("n1", "pandora"))
+
+	select {
+	case batch := <-bot.libraNotify:
+		if len(batch) != 1 || batch[0].ID != "n1" {
+			t.Fatalf("batch = %+v", batch)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("fallback poll did not push the new notification")
 	}
 }
 
